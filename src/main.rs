@@ -22,9 +22,9 @@ use repo_radar::adapters::reporter::{
 use repo_radar::adapters::web::{self, AppState};
 use repo_radar::cli::{Cli, Command, ConfigAction};
 use repo_radar::collect::{
-    BotFlags, apply_bot_ranking, build_source, drop_ignored_cached, filter_ignored_results,
-    ingest_source, mark_results_seen, merged_own_repos, persist_results_to_kb, render_stdout,
-    resolve_kb_path,
+    BotFlags, apply_bot_ranking, build_source, collector_analyzer_config, drop_ignored_cached,
+    filter_ignored_results, ingest_source, mark_results_seen, merged_own_repos,
+    persist_results_to_kb, render_stdout, resolve_kb_path,
 };
 use repo_radar::config::{config_path, load_config, write_default_config};
 use repo_radar::domain::compare::CompareService;
@@ -254,12 +254,22 @@ async fn handle_scan(
     info!("config loaded");
 
     if dry_run {
-        println!(
-            "{} Dry-run mode — showing resolved config:\n",
-            "Dry run:".yellow().bold()
-        );
-        let output = toml::to_string_pretty(&config).into_diagnostic()?;
-        println!("{output}");
+        if flags.wants_stdout() && flags.output_format("json") == "json" {
+            let payload = serde_json::json!({
+                "dry_run": true,
+                "config": config,
+            });
+            let rendered = serde_json::to_string_pretty(&payload).into_diagnostic()?;
+            println!("{rendered}");
+            eprintln!("Dry-run mode — resolved config emitted as JSON");
+        } else {
+            println!(
+                "{} Dry-run mode — showing resolved config:\n",
+                "Dry run:".yellow().bold()
+            );
+            let output = toml::to_string_pretty(&config).into_diagnostic()?;
+            println!("{output}");
+        }
         return Ok(());
     }
 
@@ -311,6 +321,7 @@ async fn handle_scan(
     };
 
     // Analyzer: RepoForge if path configured, otherwise Noop
+    let noop_analyzer = config.analyzer.repoforge_path.is_none();
     let analyzer = if let Some(ref repoforge_path) = config.analyzer.repoforge_path {
         AnalyzerAdapter::Repoforge(RepoforgeAnalyzer::new(
             repoforge_path.clone(),
@@ -350,6 +361,10 @@ async fn handle_scan(
 
     let seen_before = seen.urls();
 
+    // Bot collector mode and NoopAnalyzer must not drop candidates via
+    // deep_analysis_min_relevance / deep_analysis_top_n before --min-score/--top.
+    let scan_analyzer = collector_analyzer_config(config.analyzer.clone(), &flags, noop_analyzer);
+
     let mut pipeline = Pipeline::new(
         source,
         filter,
@@ -360,7 +375,7 @@ async fn handle_scan(
         seen,
         None,
     )
-    .with_analyzer_config(config.analyzer.clone())
+    .with_analyzer_config(scan_analyzer)
     .with_own_repos(own_repos)
     .with_persist_seen(!flags.ranking_requested());
 

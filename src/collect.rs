@@ -45,6 +45,12 @@ impl BotFlags {
         self.only_new || self.top.is_some() || self.min_score.is_some()
     }
 
+    /// True when scan/ingest is acting as a bot collector rather than interactive deep analysis.
+    #[must_use]
+    pub fn collector_mode(&self) -> bool {
+        self.wants_stdout() || self.ranking_requested()
+    }
+
     #[must_use]
     pub fn output_format<'a>(&'a self, config_default: &'a str) -> &'a str {
         self.format.as_deref().unwrap_or(config_default)
@@ -59,6 +65,21 @@ impl BotFlags {
         }
         Ok(())
     }
+}
+
+/// Disable scan-time deep-analysis cutoffs for collector/bot ranking.
+///
+/// `--min-score` and `--top` remain the authoritative filters in bot mode.
+#[must_use]
+pub fn collector_analyzer_config(
+    mut config: crate::config::AnalyzerConfig,
+    flags: &BotFlags,
+    noop_analyzer: bool,
+) -> crate::config::AnalyzerConfig {
+    if noop_analyzer || flags.collector_mode() {
+        config.deep_analysis_top_n = 0;
+    }
+    config
 }
 
 /// Build a `SourceAdapter` from config, supporting both `[[feeds]]` (legacy)
@@ -397,5 +418,28 @@ mod tests {
         let err =
             apply_bot_ranking(vec![sample("a", 0.5)], &flags, &HashSet::new(), None).unwrap_err();
         assert!(err.contains("knowledge base"));
+    }
+
+    #[test]
+    fn collector_mode_disables_deep_analysis_cutoff() {
+        let defaults = crate::config::AnalyzerConfig::default();
+        assert_eq!(defaults.deep_analysis_top_n, 5);
+        assert!((defaults.deep_analysis_min_relevance - 0.15).abs() < f64::EPSILON);
+
+        let bot = BotFlags {
+            stdout: true,
+            only_new: true,
+            top: Some(5),
+            min_score: Some(0.05),
+            format: Some("json".into()),
+        };
+        let adjusted = collector_analyzer_config(defaults.clone(), &bot, false);
+        assert_eq!(adjusted.deep_analysis_top_n, 0);
+
+        let interactive = collector_analyzer_config(defaults.clone(), &BotFlags::default(), false);
+        assert_eq!(interactive.deep_analysis_top_n, 5);
+
+        let noop = collector_analyzer_config(defaults, &BotFlags::default(), true);
+        assert_eq!(noop.deep_analysis_top_n, 0);
     }
 }

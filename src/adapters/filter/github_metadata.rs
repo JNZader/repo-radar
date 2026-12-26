@@ -137,21 +137,30 @@ async fn filter_entries(
 
             let repo_data = match octocrab.repos(&owner, &repo).get().await {
                 Ok(r) => r,
-                Err(octocrab::Error::GitHub { source, .. })
-                    if source.message.contains("Not Found") =>
-                {
+                Err(e) if is_not_found(&e) => {
                     warn!(owner = %owner, repo = %repo, "repo not found (404), skipping");
                     continue;
                 }
-                Err(e) => {
-                    let err_str = e.to_string();
-                    if err_str.contains("404") {
-                        warn!(owner = %owner, repo = %repo, "repo not found (404), skipping");
-                        continue;
+                Err(e) if is_unrecoverable_github_error(&e) => {
+                    warn!(
+                        owner = %owner,
+                        repo = %repo,
+                        error = %e,
+                        "unrecoverable GitHub auth/rate-limit error; stopping further fetches"
+                    );
+                    if candidates.is_empty() {
+                        return Err(unrecoverable_filter_error(&owner, &repo, &e));
                     }
-                    return Err(FilterError::GitHubApi(format!(
-                        "failed to fetch {owner}/{repo}: {e}"
-                    )));
+                    break;
+                }
+                Err(e) => {
+                    warn!(
+                        owner = %owner,
+                        repo = %repo,
+                        error = %e,
+                        "failed to fetch GitHub metadata, skipping repo"
+                    );
+                    continue;
                 }
             };
 
@@ -224,15 +233,12 @@ async fn filter_entries(
         }
 
         if !config.languages.is_empty() {
-            let matches = metadata
-                .language
-                .as_ref()
-                .is_some_and(|lang| {
-                    config
-                        .languages
-                        .iter()
-                        .any(|l| l.eq_ignore_ascii_case(lang))
-                });
+            let matches = metadata.language.as_ref().is_some_and(|lang| {
+                config
+                    .languages
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(lang))
+            });
             if !matches {
                 info!(
                     owner = %owner,
@@ -245,12 +251,10 @@ async fn filter_entries(
         }
 
         if !config.topics.is_empty() {
-            let has_overlap = metadata.topics.iter().any(|t| {
-                config
-                    .topics
-                    .iter()
-                    .any(|ct| ct.eq_ignore_ascii_case(t))
-            });
+            let has_overlap = metadata
+                .topics
+                .iter()
+                .any(|t| config.topics.iter().any(|ct| ct.eq_ignore_ascii_case(t)));
             if !has_overlap {
                 info!(owner = %owner, repo = %repo, "no topic overlap, skipping");
                 continue;
@@ -291,6 +295,54 @@ fn try_cache_hit(cache: &Option<Mutex<RepoCache>>, key: &str) -> Option<RepoMeta
         archived: cached.archived,
         pushed_at: None, // pushed_at is not stored in cache
     })
+}
+
+fn is_not_found(error: &octocrab::Error) -> bool {
+    match error {
+        octocrab::Error::GitHub { source, .. } => {
+            source.status_code.as_u16() == 404 || source.message.contains("Not Found")
+        }
+        other => other.to_string().contains("404"),
+    }
+}
+
+fn is_unrecoverable_github_error(error: &octocrab::Error) -> bool {
+    match error {
+        octocrab::Error::GitHub { source, .. } => {
+            let status = source.status_code.as_u16();
+            if status == 401 || status == 429 {
+                return true;
+            }
+            if status == 403 {
+                let message = source.message.to_ascii_lowercase();
+                return message.contains("rate limit")
+                    || message.contains("bad credentials")
+                    || message.contains("requires authentication")
+                    || message.contains("api rate limit");
+            }
+            false
+        }
+        other => {
+            let text = other.to_string().to_ascii_lowercase();
+            text.contains("401")
+                || text.contains("429")
+                || text.contains("rate limit")
+                || text.contains("bad credentials")
+        }
+    }
+}
+
+fn unrecoverable_filter_error(owner: &str, repo: &str, error: &octocrab::Error) -> FilterError {
+    if let octocrab::Error::GitHub { source, .. } = error {
+        let status = source.status_code.as_u16();
+        let message = source.message.to_ascii_lowercase();
+        if status == 429 || message.contains("rate limit") {
+            return FilterError::RateLimited {
+                reset_at: "unknown".into(),
+            };
+        }
+    }
+    FilterError::GitHubApi(format!("failed to fetch {owner}/{repo}: {error}"))
 }
 
 /// Parse `owner` and `repo` from a GitHub URL like `https://github.com/owner/repo`.
@@ -427,10 +479,7 @@ mod tests {
             .await;
     }
 
-    fn build_filter_with_mock(
-        server: &MockServer,
-        config: FilterConfig,
-    ) -> GitHubMetadataFilter {
+    fn build_filter_with_mock(server: &MockServer, config: FilterConfig) -> GitHubMetadataFilter {
         let octocrab = octocrab::Octocrab::builder()
             .base_uri(server.uri())
             .expect("valid URI")
@@ -447,8 +496,15 @@ mod tests {
             &server,
             "owner",
             "low-stars",
-            ResponseTemplate::new(200)
-                .set_body_json(github_repo_json("owner", "low-stars", 5, Some("Rust"), false, false, &[])),
+            ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "owner",
+                "low-stars",
+                5,
+                Some("Rust"),
+                false,
+                false,
+                &[],
+            )),
         )
         .await;
 
@@ -464,7 +520,10 @@ mod tests {
         let entries = vec![sample_entry("owner", "low-stars")];
         let candidates = filter.filter(entries).await.unwrap();
 
-        assert!(candidates.is_empty(), "repo with 5 stars should be excluded when min_stars=10");
+        assert!(
+            candidates.is_empty(),
+            "repo with 5 stars should be excluded when min_stars=10"
+        );
     }
 
     #[tokio::test]
@@ -475,8 +534,15 @@ mod tests {
             &server,
             "owner",
             "python-repo",
-            ResponseTemplate::new(200)
-                .set_body_json(github_repo_json("owner", "python-repo", 100, Some("Python"), false, false, &[])),
+            ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "owner",
+                "python-repo",
+                100,
+                Some("Python"),
+                false,
+                false,
+                &[],
+            )),
         )
         .await;
 
@@ -492,7 +558,10 @@ mod tests {
         let entries = vec![sample_entry("owner", "python-repo")];
         let candidates = filter.filter(entries).await.unwrap();
 
-        assert!(candidates.is_empty(), "Python repo should be excluded when languages=[Rust, TypeScript]");
+        assert!(
+            candidates.is_empty(),
+            "Python repo should be excluded when languages=[Rust, TypeScript]"
+        );
     }
 
     #[tokio::test]
@@ -503,8 +572,15 @@ mod tests {
             &server,
             "owner",
             "forked-repo",
-            ResponseTemplate::new(200)
-                .set_body_json(github_repo_json("owner", "forked-repo", 100, Some("Rust"), true, false, &[])),
+            ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "owner",
+                "forked-repo",
+                100,
+                Some("Rust"),
+                true,
+                false,
+                &[],
+            )),
         )
         .await;
 
@@ -520,7 +596,10 @@ mod tests {
         let entries = vec![sample_entry("owner", "forked-repo")];
         let candidates = filter.filter(entries).await.unwrap();
 
-        assert!(candidates.is_empty(), "forked repo should be excluded when exclude_forks=true");
+        assert!(
+            candidates.is_empty(),
+            "forked repo should be excluded when exclude_forks=true"
+        );
     }
 
     #[tokio::test]
@@ -531,8 +610,15 @@ mod tests {
             &server,
             "owner",
             "old-repo",
-            ResponseTemplate::new(200)
-                .set_body_json(github_repo_json("owner", "old-repo", 100, Some("Rust"), false, true, &[])),
+            ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "owner",
+                "old-repo",
+                100,
+                Some("Rust"),
+                false,
+                true,
+                &[],
+            )),
         )
         .await;
 
@@ -548,7 +634,10 @@ mod tests {
         let entries = vec![sample_entry("owner", "old-repo")];
         let candidates = filter.filter(entries).await.unwrap();
 
-        assert!(candidates.is_empty(), "archived repo should be excluded when exclude_archived=true");
+        assert!(
+            candidates.is_empty(),
+            "archived repo should be excluded when exclude_archived=true"
+        );
     }
 
     #[tokio::test]
@@ -559,8 +648,7 @@ mod tests {
             &server,
             "owner",
             "deleted-repo",
-            ResponseTemplate::new(404)
-                .set_body_json(serde_json::json!({"message": "Not Found"})),
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({"message": "Not Found"})),
         )
         .await;
 
@@ -569,7 +657,10 @@ mod tests {
         let entries = vec![sample_entry("owner", "deleted-repo")];
         let candidates = filter.filter(entries).await.unwrap();
 
-        assert!(candidates.is_empty(), "404 repo should be skipped, not error");
+        assert!(
+            candidates.is_empty(),
+            "404 repo should be skipped, not error"
+        );
     }
 
     #[tokio::test]
@@ -578,18 +669,15 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/repos/owner/great-repo"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(github_repo_json(
-                        "owner",
-                        "great-repo",
-                        500,
-                        Some("Rust"),
-                        false,
-                        false,
-                        &["cli", "tooling"],
-                    )),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "owner",
+                "great-repo",
+                500,
+                Some("Rust"),
+                false,
+                false,
+                &["cli", "tooling"],
+            )))
             .expect(1)
             .mount(&server)
             .await;
@@ -615,7 +703,10 @@ mod tests {
         assert!(!c.fork);
         assert!(!c.archived);
         assert_eq!(c.topics, vec!["cli", "tooling"]);
-        assert!(c.pushed_at.is_some(), "pushed_at must be populated from GitHub API response");
+        assert!(
+            c.pushed_at.is_some(),
+            "pushed_at must be populated from GitHub API response"
+        );
     }
 
     #[test]
@@ -649,8 +740,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let cache_path = dir.path().join("cache.json");
-        let mut cache =
-            RepoCache::load(&cache_path, std::time::Duration::from_secs(3600)).unwrap();
+        let mut cache = RepoCache::load(&cache_path, std::time::Duration::from_secs(3600)).unwrap();
 
         // Pre-populate cache
         cache.insert(
@@ -680,8 +770,7 @@ mod tests {
             .expect("valid URI")
             .build()
             .expect("build octocrab");
-        let filter =
-            GitHubMetadataFilter::with_octocrab_and_cache(config, octocrab, cache);
+        let filter = GitHubMetadataFilter::with_octocrab_and_cache(config, octocrab, cache);
         let entries = vec![sample_entry("owner", "cached-repo")];
         let candidates = filter.filter(entries).await.unwrap();
 
@@ -696,25 +785,22 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/repos/owner/new-repo"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(github_repo_json(
-                    "owner",
-                    "new-repo",
-                    200,
-                    Some("Rust"),
-                    false,
-                    false,
-                    &[],
-                )),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "owner",
+                "new-repo",
+                200,
+                Some("Rust"),
+                false,
+                false,
+                &[],
+            )))
             .expect(1) // Exactly one API call
             .mount(&server)
             .await;
 
         let dir = tempfile::tempdir().unwrap();
         let cache_path = dir.path().join("cache.json");
-        let cache =
-            RepoCache::load(&cache_path, std::time::Duration::from_secs(3600)).unwrap();
+        let cache = RepoCache::load(&cache_path, std::time::Duration::from_secs(3600)).unwrap();
 
         let config = FilterConfig {
             min_stars: 0,
@@ -729,8 +815,7 @@ mod tests {
             .expect("valid URI")
             .build()
             .expect("build octocrab");
-        let filter =
-            GitHubMetadataFilter::with_octocrab_and_cache(config, octocrab, cache);
+        let filter = GitHubMetadataFilter::with_octocrab_and_cache(config, octocrab, cache);
         let entries = vec![sample_entry("owner", "new-repo")];
         let candidates = filter.filter(entries).await.unwrap();
 
@@ -738,8 +823,176 @@ mod tests {
         assert_eq!(candidates[0].stars, 200);
 
         // Verify cache was written to disk
-        let loaded =
-            RepoCache::load(&cache_path, std::time::Duration::from_secs(3600)).unwrap();
+        let loaded = RepoCache::load(&cache_path, std::time::Duration::from_secs(3600)).unwrap();
         assert!(loaded.get("owner/new-repo").is_some());
+    }
+
+    #[tokio::test]
+    async fn follows_renamed_repo_redirect_and_keeps_other_repos() {
+        let server = MockServer::start().await;
+        let redirect_target = format!("{}/repositories/1507858237", server.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/repos/erfanzar/inferrex"))
+            .respond_with(
+                ResponseTemplate::new(301).insert_header("Location", redirect_target.as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repositories/1507858237"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "erfanzar",
+                "inferrex",
+                42,
+                Some("Python"),
+                false,
+                false,
+                &[],
+            )))
+            .mount(&server)
+            .await;
+        setup_mock_github(
+            &server,
+            "semgrep",
+            "semgrep",
+            ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "semgrep",
+                "semgrep",
+                900,
+                Some("OCaml"),
+                false,
+                false,
+                &[],
+            )),
+        )
+        .await;
+
+        let config = FilterConfig {
+            min_stars: 0,
+            languages: vec![],
+            topics: vec![],
+            exclude_forks: false,
+            exclude_archived: false,
+        };
+        let filter = build_filter_with_mock(&server, config);
+        let entries = vec![
+            sample_entry("erfanzar", "inferrex"),
+            sample_entry("semgrep", "semgrep"),
+        ];
+        let candidates = filter.filter(entries).await.unwrap();
+        let names: Vec<_> = candidates.iter().map(|c| c.repo_name.as_str()).collect();
+        assert!(
+            names.contains(&"inferrex"),
+            "renamed repo 301 must be followed, got {names:?}"
+        );
+        assert!(
+            names.contains(&"semgrep"),
+            "valid repo in the same batch must be kept, got {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn isolates_per_repo_fetch_errors() {
+        let server = MockServer::start().await;
+        setup_mock_github(
+            &server,
+            "owner",
+            "broken-repo",
+            ResponseTemplate::new(500).set_body_json(serde_json::json!({"message": "boom"})),
+        )
+        .await;
+        setup_mock_github(
+            &server,
+            "semgrep",
+            "semgrep",
+            ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "semgrep",
+                "semgrep",
+                900,
+                Some("OCaml"),
+                false,
+                false,
+                &[],
+            )),
+        )
+        .await;
+
+        let config = FilterConfig {
+            min_stars: 0,
+            languages: vec![],
+            topics: vec![],
+            exclude_forks: false,
+            exclude_archived: false,
+        };
+        let filter = build_filter_with_mock(&server, config);
+        let entries = vec![
+            sample_entry("owner", "broken-repo"),
+            sample_entry("semgrep", "semgrep"),
+        ];
+        let candidates = filter.filter(entries).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].repo_name, "semgrep");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_preserves_already_fetched_items() {
+        let server = MockServer::start().await;
+        setup_mock_github(
+            &server,
+            "semgrep",
+            "semgrep",
+            ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "semgrep",
+                "semgrep",
+                900,
+                Some("OCaml"),
+                false,
+                false,
+                &[],
+            )),
+        )
+        .await;
+        setup_mock_github(
+            &server,
+            "owner",
+            "limited",
+            ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "message": "API rate limit exceeded"
+            })),
+        )
+        .await;
+        setup_mock_github(
+            &server,
+            "owner",
+            "later",
+            ResponseTemplate::new(200).set_body_json(github_repo_json(
+                "owner",
+                "later",
+                10,
+                Some("Rust"),
+                false,
+                false,
+                &[],
+            )),
+        )
+        .await;
+
+        let config = FilterConfig {
+            min_stars: 0,
+            languages: vec![],
+            topics: vec![],
+            exclude_forks: false,
+            exclude_archived: false,
+        };
+        let filter = build_filter_with_mock(&server, config);
+        let entries = vec![
+            sample_entry("semgrep", "semgrep"),
+            sample_entry("owner", "limited"),
+            sample_entry("owner", "later"),
+        ];
+        let candidates = filter.filter(entries).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].repo_name, "semgrep");
     }
 }

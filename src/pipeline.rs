@@ -755,4 +755,89 @@ mod tests {
             "display must mention categorized count"
         );
     }
+
+    #[tokio::test]
+    async fn deep_analysis_cutoff_skipped_when_top_n_is_zero() {
+        use crate::adapters::analyzer::NoopAnalyzer;
+        use crate::adapters::categorizer::NoopCategorizer;
+        use crate::adapters::crossref::NoopCrossRef;
+        use crate::adapters::reporter::NoopReporter;
+        use crate::config::AnalyzerConfig;
+        use crate::domain::model::OwnRepoSummary;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen = SeenStore::load(&dir.path().join("seen.json")).unwrap();
+
+        let analyzer_config = AnalyzerConfig {
+            deep_analysis_top_n: 0,
+            ..AnalyzerConfig::default()
+        };
+
+        let mut pipeline = Pipeline::new(
+            CountingSource(3),
+            crate::adapters::filter::PassThroughFilter,
+            NoopCategorizer,
+            NoopAnalyzer,
+            NoopCrossRef,
+            NoopReporter,
+            seen,
+            None,
+        )
+        .with_analyzer_config(analyzer_config)
+        .with_own_repos(vec![OwnRepoSummary {
+            name: "biogas-platform".into(),
+            description: Some("Biogas monitoring".into()),
+            topics: vec!["iot".into()],
+            languages: vec!["Python".into()],
+            url: None,
+            weight: 1.0,
+        }]);
+
+        let (report, results) = pipeline.run().await.unwrap();
+        assert_eq!(report.candidates_filtered, 3);
+        assert_eq!(
+            results.len(),
+            3,
+            "collector mode must keep candidates below deep_analysis_min_relevance"
+        );
+    }
+
+    #[tokio::test]
+    async fn deep_analysis_cutoff_drops_low_relevance_when_enabled() {
+        use crate::adapters::analyzer::NoopAnalyzer;
+        use crate::adapters::categorizer::NoopCategorizer;
+        use crate::adapters::crossref::NoopCrossRef;
+        use crate::adapters::reporter::NoopReporter;
+        use crate::config::AnalyzerConfig;
+        use crate::domain::model::OwnRepoSummary;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen = SeenStore::load(&dir.path().join("seen.json")).unwrap();
+
+        let mut pipeline = Pipeline::new(
+            CountingSource(3),
+            crate::adapters::filter::PassThroughFilter,
+            NoopCategorizer,
+            NoopAnalyzer,
+            NoopCrossRef,
+            NoopReporter,
+            seen,
+            None,
+        )
+        .with_analyzer_config(AnalyzerConfig::default())
+        .with_own_repos(vec![OwnRepoSummary {
+            name: "biogas-platform".into(),
+            description: Some("Biogas monitoring".into()),
+            topics: vec!["iot".into()],
+            languages: vec!["Python".into()],
+            url: None,
+            weight: 1.0,
+        }]);
+
+        let (_report, results) = pipeline.run().await.unwrap();
+        assert!(
+            results.is_empty(),
+            "interactive deep analysis still applies min_relevance when top_n > 0"
+        );
+    }
 }

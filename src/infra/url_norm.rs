@@ -80,15 +80,17 @@ pub fn normalize_parsed_url(url: &Url) -> String {
     if host.as_deref() == Some("huggingface.co")
         && let Some(id) = huggingface_identity(url)
     {
+        let owner = id.owner.to_ascii_lowercase();
+        let name = id.name.to_ascii_lowercase();
         return match id.kind {
-            "dataset" if id.owner.is_empty() => {
-                format!("https://huggingface.co/datasets/{}", id.name)
+            "dataset" if owner.is_empty() => {
+                format!("https://huggingface.co/datasets/{name}")
             }
-            "dataset" => format!("https://huggingface.co/datasets/{}/{}", id.owner, id.name),
-            "space" => format!("https://huggingface.co/spaces/{}/{}", id.owner, id.name),
-            "paper" => format!("https://huggingface.co/papers/{}", id.name),
-            _ if id.owner.is_empty() => format!("https://huggingface.co/{}", id.name),
-            _ => format!("https://huggingface.co/{}/{}", id.owner, id.name),
+            "dataset" => format!("https://huggingface.co/datasets/{owner}/{name}"),
+            "space" => format!("https://huggingface.co/spaces/{owner}/{name}"),
+            "paper" => format!("https://huggingface.co/papers/{name}"),
+            _ if owner.is_empty() => format!("https://huggingface.co/{name}"),
+            _ => format!("https://huggingface.co/{owner}/{name}"),
         };
     }
 
@@ -135,47 +137,51 @@ pub fn huggingface_identity(url: &Url) -> Option<HuggingFaceIdentity> {
     if host != "huggingface.co" {
         return None;
     }
-    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let segments: Vec<String> = url
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
     match segments.as_slice() {
-        ["datasets", name] => Some(HuggingFaceIdentity {
+        [datasets, name] if datasets == "datasets" => Some(HuggingFaceIdentity {
             kind: "dataset",
             owner: String::new(),
-            name: (*name).to_string(),
+            name: name.clone(),
         }),
-        ["datasets", owner, name, ..] => Some(HuggingFaceIdentity {
+        [datasets, owner, name, ..] if datasets == "datasets" => Some(HuggingFaceIdentity {
             kind: "dataset",
-            owner: (*owner).to_string(),
-            name: (*name).to_string(),
+            owner: owner.clone(),
+            name: name.clone(),
         }),
-        ["spaces", owner, name, ..] => Some(HuggingFaceIdentity {
+        [spaces, owner, name, ..] if spaces == "spaces" => Some(HuggingFaceIdentity {
             kind: "space",
-            owner: (*owner).to_string(),
-            name: (*name).to_string(),
+            owner: owner.clone(),
+            name: name.clone(),
         }),
-        ["models", owner, name, ..] => Some(HuggingFaceIdentity {
+        [models, owner, name, ..] if models == "models" => Some(HuggingFaceIdentity {
             kind: "model",
-            owner: (*owner).to_string(),
-            name: (*name).to_string(),
+            owner: owner.clone(),
+            name: name.clone(),
         }),
-        ["models", name] => Some(HuggingFaceIdentity {
+        [models, name] if models == "models" => Some(HuggingFaceIdentity {
             kind: "model",
             owner: String::new(),
-            name: (*name).to_string(),
+            name: name.clone(),
         }),
-        ["papers", id, ..] => Some(HuggingFaceIdentity {
+        [papers, id, ..] if papers == "papers" => Some(HuggingFaceIdentity {
             kind: "paper",
             owner: String::new(),
-            name: (*id).to_string(),
+            name: id.clone(),
         }),
-        [name] if !HF_RESERVED.contains(name) => Some(HuggingFaceIdentity {
+        [name] if !HF_RESERVED.contains(&name.as_str()) => Some(HuggingFaceIdentity {
             kind: "model",
             owner: String::new(),
-            name: (*name).to_string(),
+            name: name.clone(),
         }),
-        [owner, name, ..] if !HF_RESERVED.contains(owner) => Some(HuggingFaceIdentity {
+        [owner, name, ..] if !HF_RESERVED.contains(&owner.as_str()) => Some(HuggingFaceIdentity {
             kind: "model",
-            owner: (*owner).to_string(),
-            name: (*name).to_string(),
+            owner: owner.clone(),
+            name: name.clone(),
         }),
         _ => None,
     }
@@ -204,7 +210,7 @@ pub fn kb_identity_key(url: &Url) -> Option<String> {
             repo.to_ascii_lowercase()
         ));
     }
-    huggingface_identity(url).map(|id| id.kb_id())
+    huggingface_identity(url).map(|id| id.kb_id().to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -246,7 +252,7 @@ mod tests {
         let url = Url::parse("https://huggingface.co/meta-llama/Llama-3.1-8B").unwrap();
         assert_eq!(
             huggingface_owner_repo(&url),
-            Some(("hf:model".into(), "meta-llama/Llama-3.1-8B".into()))
+            Some(("hf:model".into(), "meta-llama/llama-3.1-8b".into()))
         );
     }
 
@@ -279,6 +285,31 @@ mod tests {
         assert_eq!(
             huggingface_identity(&space).unwrap().kb_id(),
             "hf:space/acme/demo"
+        );
+    }
+
+    #[test]
+    fn huggingface_url_normalizes_owner_and_name_case() {
+        assert_eq!(
+            normalize_repo_url("https://huggingface.co/datasets/openai/gsm8k").as_deref(),
+            Some("https://huggingface.co/datasets/openai/gsm8k")
+        );
+        assert_eq!(
+            normalize_repo_url("https://huggingface.co/datasets/OpenAI/gsm8k").as_deref(),
+            Some("https://huggingface.co/datasets/openai/gsm8k")
+        );
+        assert!(urls_equivalent(
+            "https://huggingface.co/datasets/openai/gsm8k",
+            "https://huggingface.co/datasets/OpenAI/gsm8k"
+        ));
+        assert!(urls_equivalent(
+            "https://huggingface.co/Meta-Llama/Llama-3.1-8B",
+            "https://huggingface.co/meta-llama/llama-3.1-8b"
+        ));
+        let mixed = Url::parse("https://huggingface.co/datasets/OpenAI/gsm8k").unwrap();
+        assert_eq!(
+            huggingface_identity(&mixed).unwrap().kb_id(),
+            "hf:dataset/openai/gsm8k"
         );
     }
 }

@@ -100,6 +100,6 @@ mod tests {
         assert_eq!(candidates[0].owner, "acme");
         assert_eq!(candidates[0].topics, vec!["cli", "rust"]);
         assert_eq!(candidates[1].owner, "hf:model");
-        assert_eq!(candidates[1].repo_name, "meta-llama/Llama-3.1-8B");
+        assert_eq!(candidates[1].repo_name, "meta-llama/llama-3.1-8b");
     }
 }

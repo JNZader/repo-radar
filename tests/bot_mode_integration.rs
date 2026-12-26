@@ -330,6 +330,187 @@ fn scan_accumulate_stdout_keeps_json_clean() {
 }
 
 #[test]
+fn scan_dry_run_stdout_json_has_no_ansi() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--dry-run",
+            "--stdout",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "dry-run JSON stdout must not contain ANSI codes: {stdout:?}"
+    );
+    let json: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("stdout must be valid JSON ({e}): {stdout}"));
+    assert_eq!(json["dry_run"], true);
+    assert!(json["config"].is_object());
+}
+
+#[test]
+fn ingest_json_array_skips_invalid_items_and_keeps_valid() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let input = tmp.path().join("items.json");
+    std::fs::write(
+        &input,
+        r#"[
+            {"title":"missing url"},
+            {"url":"not-a-url"},
+            {"url":"https://github.com/tokio-rs/tokio","title":"Tokio"}
+        ]"#,
+    )
+    .unwrap();
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "manual",
+            "--input",
+            input.to_str().unwrap(),
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("missing url") || stderr.contains("invalid url"),
+        "invalid JSON items must warn on stderr: {stderr}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(json["count"], 1);
+    assert_eq!(
+        json["items"][0]["analysis"]["candidate"]["repo_name"],
+        "tokio"
+    );
+}
+
+#[test]
+fn feedback_ignore_is_case_insensitive_for_huggingface_urls() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+
+    let fb = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "feedback",
+            "https://huggingface.co/datasets/openai/gsm8k",
+            "--ignore",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fb.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+
+    let input = tmp.path().join("hf.txt");
+    std::fs::write(
+        &input,
+        "https://huggingface.co/datasets/OpenAI/gsm8k\nhttps://huggingface.co/datasets/squad\n",
+    )
+    .unwrap();
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "huggingface",
+            "--input",
+            input.to_str().unwrap(),
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    let items = json["items"].as_array().unwrap();
+    assert!(
+        items.iter().all(|item| {
+            let url = item["analysis"]["candidate"]["entry"]["repo_url"]
+                .as_str()
+                .unwrap_or("");
+            !url.to_ascii_lowercase().contains("gsm8k")
+        }),
+        "ignored HF dataset must be suppressed across casing: {json}"
+    );
+    assert!(
+        items.iter().any(|item| {
+            item["analysis"]["candidate"]["entry"]["repo_url"]
+                .as_str()
+                .unwrap_or("")
+                .contains("squad")
+        }),
+        "non-ignored HF dataset must remain: {json}"
+    );
+}
+
+#[test]
+fn scan_accumulate_persists_when_repoforge_missing() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--accumulate",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warn_count = stderr.matches("repoforge").count();
+    assert!(
+        warn_count <= 2,
+        "missing repoforge should not spam per-repo errors, got {warn_count} mentions: {stderr}"
+    );
+}
+
+#[test]
 fn feedback_rejects_invalid_url() {
     let tmp = TempDir::new().unwrap();
     let config = write_min_config(&tmp);
