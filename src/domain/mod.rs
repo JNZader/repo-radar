@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod categorizer;
 pub mod compare;
 pub mod crossref;
+pub mod dedup;
 pub mod diff;
 pub mod feedback;
 pub mod filter;

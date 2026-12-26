@@ -25,6 +25,7 @@ fn parse_scan_defaults() {
             max_per_repo,
             format,
             stdout,
+            no_mark_seen,
         } => {
             assert!(!dry_run);
             assert!(stage.is_none());
@@ -38,6 +39,7 @@ fn parse_scan_defaults() {
             assert!(max_per_repo.is_none());
             assert!(format.is_none());
             assert!(!stdout);
+            assert!(!no_mark_seen);
         }
         other => panic!("expected Scan, got {other:?}"),
     }
@@ -358,6 +360,38 @@ fn parse_scan_bot_flags() {
             assert!(stdout);
         }
         other => panic!("expected Scan, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_scan_no_mark_seen_and_mark_seen() {
+    let scan = Cli::try_parse_from(["repo-radar", "scan", "--no-mark-seen"]).unwrap();
+    match scan.command {
+        repo_radar::cli::Command::Scan { no_mark_seen, .. } => assert!(no_mark_seen),
+        other => panic!("expected Scan, got {other:?}"),
+    }
+
+    let ingest =
+        Cli::try_parse_from(["repo-radar", "ingest", "--source", "x", "--no-mark-seen"]).unwrap();
+    match ingest.command {
+        repo_radar::cli::Command::Ingest { no_mark_seen, .. } => assert!(no_mark_seen),
+        other => panic!("expected Ingest, got {other:?}"),
+    }
+
+    let mark = Cli::try_parse_from([
+        "repo-radar",
+        "mark-seen",
+        "https://github.com/owner/repo",
+        "--input",
+        "-",
+    ])
+    .unwrap();
+    match mark.command {
+        repo_radar::cli::Command::MarkSeen { urls, input } => {
+            assert_eq!(urls, vec!["https://github.com/owner/repo".to_string()]);
+            assert_eq!(input.as_deref(), Some("-"));
+        }
+        other => panic!("expected MarkSeen, got {other:?}"),
     }
 }
 

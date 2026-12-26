@@ -328,8 +328,14 @@ async fn get_nonexistent_returns_404_html() {
     assert!(ct.contains("html"), "expected HTML error page, got {ct}");
 
     let text = get_body_text(response).await;
-    assert!(text.contains("404"), "error page should contain status code");
-    assert!(text.contains("Not Found"), "error page should contain title");
+    assert!(
+        text.contains("404"),
+        "error page should contain status code"
+    );
+    assert!(
+        text.contains("Not Found"),
+        "error page should contain title"
+    );
 }
 
 // ── GET /api/nonexistent → 404 JSON ────────────────────────────────
@@ -358,7 +364,10 @@ async fn get_api_nonexistent_returns_404_json() {
     assert!(ct.contains("json"), "expected JSON error, got {ct}");
 
     let text = get_body_text(response).await;
-    assert!(text.contains("not_found"), "JSON error should contain error field");
+    assert!(
+        text.contains("not_found"),
+        "JSON error should contain error field"
+    );
 }
 
 // ── Dashboard with results includes chart data ──────────────────────

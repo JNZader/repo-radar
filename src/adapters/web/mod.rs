@@ -8,11 +8,11 @@ pub mod templates;
 use std::sync::Arc;
 
 use askama::Template;
-use axum::{Extension, Router, middleware};
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router, middleware};
 use serde_json::json;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
@@ -73,7 +73,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/scan/events", get(handlers::scan::scan_events))
         .route("/reports", get(handlers::pages::reports_page))
         .route("/reports/{id}", get(handlers::pages::report_detail))
-        .route("/compare/{owner}/{repo}", get(handlers::compare::compare_view))
+        .route(
+            "/compare/{owner}/{repo}",
+            get(handlers::compare::compare_view),
+        )
         .route("/diff", get(handlers::diff::diff_default))
         .route("/diff/{id_a}/{id_b}", get(handlers::diff::diff_html))
         .route("/api/diff/{id_a}/{id_b}", get(handlers::diff::diff_api))
@@ -86,9 +89,7 @@ pub fn router(state: AppState) -> Router {
         app.layer(middleware::from_fn(auth::require_bearer_token))
             .layer(Extension(ExpectedToken(token)))
     } else {
-        tracing::warn!(
-            "Dashboard running without auth \u{2014} only accessible on localhost"
-        );
+        tracing::warn!("Dashboard running without auth \u{2014} only accessible on localhost");
         app
     }
 }
@@ -127,12 +128,21 @@ mod tests {
         struct TestPage;
 
         let rendered = TestPage.render().unwrap();
-        assert!(rendered.contains("<!DOCTYPE html>"), "should have HTML5 doctype");
+        assert!(
+            rendered.contains("<!DOCTYPE html>"),
+            "should have HTML5 doctype"
+        );
         assert!(rendered.contains("repo-radar"), "should have brand name");
-        assert!(rendered.contains("cdn.tailwindcss.com"), "should load Tailwind");
+        assert!(
+            rendered.contains("cdn.tailwindcss.com"),
+            "should load Tailwind"
+        );
         assert!(rendered.contains("htmx.org@2.0.4"), "should load HTMX");
         assert!(rendered.contains("chart.js"), "should load Chart.js");
-        assert!(rendered.contains("<p>hello</p>"), "should render block content");
+        assert!(
+            rendered.contains("<p>hello</p>"),
+            "should render block content"
+        );
     }
 
     #[tokio::test]
@@ -193,7 +203,10 @@ mod tests {
             .unwrap()
             .to_bytes();
         let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(text.contains("<!DOCTYPE html>"), "should render full HTML page");
+        assert!(
+            text.contains("<!DOCTYPE html>"),
+            "should render full HTML page"
+        );
         assert!(text.contains("repo-radar"), "should contain brand name");
         assert!(
             text.contains("No scan results yet"),

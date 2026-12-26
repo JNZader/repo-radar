@@ -1,8 +1,8 @@
 use askama::Template;
+use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Response};
-use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::web::AppState;
@@ -91,9 +91,10 @@ pub async fn get_results(
             current_page: page,
             total_pages,
         };
-        Html(tmpl.render().unwrap_or_else(|e| {
-            format!("<tr><td colspan=\"6\">Template error: {e}</td></tr>")
-        }))
+        Html(
+            tmpl.render()
+                .unwrap_or_else(|e| format!("<tr><td colspan=\"6\">Template error: {e}</td></tr>")),
+        )
         .into_response()
     } else {
         Json(ResultsResponse {
@@ -107,11 +108,7 @@ pub async fn get_results(
     }
 }
 
-fn filter_results(
-    results: Vec<CrossRefResult>,
-    lang: &str,
-    topic: &str,
-) -> Vec<CrossRefResult> {
+fn filter_results(results: Vec<CrossRefResult>, lang: &str, topic: &str) -> Vec<CrossRefResult> {
     results
         .into_iter()
         .filter(|r| {
@@ -137,11 +134,7 @@ fn filter_results(
         .collect()
 }
 
-fn sort_results(
-    mut results: Vec<CrossRefResult>,
-    sort: &str,
-    dir: &str,
-) -> Vec<CrossRefResult> {
+fn sort_results(mut results: Vec<CrossRefResult>, sort: &str, dir: &str) -> Vec<CrossRefResult> {
     let ascending = dir == "asc";
     results.sort_by(|a, b| {
         let cmp = match sort {
@@ -151,35 +144,17 @@ fn sort_results(
                 .repo_name
                 .to_lowercase()
                 .cmp(&b.analysis.candidate.repo_name.to_lowercase()),
-            "stars" => a
-                .analysis
-                .candidate
-                .stars
-                .cmp(&b.analysis.candidate.stars),
+            "stars" => a.analysis.candidate.stars.cmp(&b.analysis.candidate.stars),
             "relevance" => a
                 .overall_relevance
                 .partial_cmp(&b.overall_relevance)
                 .unwrap_or(std::cmp::Ordering::Equal),
             "language" => {
-                let la = a
-                    .analysis
-                    .candidate
-                    .language
-                    .as_deref()
-                    .unwrap_or("");
-                let lb = b
-                    .analysis
-                    .candidate
-                    .language
-                    .as_deref()
-                    .unwrap_or("");
+                let la = a.analysis.candidate.language.as_deref().unwrap_or("");
+                let lb = b.analysis.candidate.language.as_deref().unwrap_or("");
                 la.to_lowercase().cmp(&lb.to_lowercase())
             }
-            _ => a
-                .analysis
-                .candidate
-                .stars
-                .cmp(&b.analysis.candidate.stars),
+            _ => a.analysis.candidate.stars.cmp(&b.analysis.candidate.stars),
         };
         if ascending { cmp } else { cmp.reverse() }
     });
@@ -190,8 +165,8 @@ fn sort_results(
 mod tests {
     use super::*;
     use crate::adapters::web::router;
-    use crate::config::AppConfig;
     use crate::adapters::web::state::ScanStatus;
+    use crate::config::AppConfig;
     use crate::domain::model::{
         AnalysisResult, CrossRefResult, FeedEntry, RepoCandidate, RepoMatch,
     };
@@ -210,8 +185,7 @@ mod tests {
                 candidate: RepoCandidate {
                     entry: FeedEntry {
                         title: name.to_string(),
-                        repo_url: Url::parse(&format!("https://github.com/owner/{name}"))
-                            .unwrap(),
+                        repo_url: Url::parse(&format!("https://github.com/owner/{name}")).unwrap(),
                         description: Some("A test repo".into()),
                         published: Some(Utc::now()),
                         source_name: "GitHub Trending".into(),

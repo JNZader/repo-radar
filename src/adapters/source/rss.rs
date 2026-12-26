@@ -42,6 +42,9 @@ async fn fetch_all_feeds(
 ) -> Result<Vec<FeedEntry>, SourceError> {
     let mut all_entries = Vec::new();
 
+    let mut failures = Vec::new();
+    let mut successes = 0usize;
+
     for feed_config in feeds {
         let feed_name = feed_config
             .name
@@ -52,13 +55,19 @@ async fn fetch_all_feeds(
 
         match fetch_single_feed(feed_config, client).await {
             Ok(entries) => {
+                successes += 1;
                 info!(feed = feed_name, count = entries.len(), "parsed entries");
                 all_entries.extend(entries);
             }
             Err(e) => {
                 warn!(feed = feed_name, error = %e, "failed to fetch feed, skipping");
+                failures.push(format!("{feed_name}: {e}"));
             }
         }
+    }
+
+    if successes == 0 && !failures.is_empty() {
+        return Err(SourceError::AllFailed(failures.join("; ")));
     }
 
     Ok(all_entries)
@@ -68,14 +77,15 @@ async fn fetch_single_feed(
     feed_config: &FeedConfig,
     client: &reqwest::Client,
 ) -> Result<Vec<FeedEntry>, SourceError> {
-    let response = client
-        .get(&feed_config.url)
-        .send()
-        .await
-        .map_err(|e| SourceError::FetchFailed {
-            url: feed_config.url.clone(),
-            reason: e.to_string(),
-        })?;
+    let response =
+        client
+            .get(&feed_config.url)
+            .send()
+            .await
+            .map_err(|e| SourceError::FetchFailed {
+                url: feed_config.url.clone(),
+                reason: e.to_string(),
+            })?;
 
     let bytes = response
         .bytes()
@@ -102,10 +112,7 @@ async fn fetch_single_feed(
     };
 
     for entry in feed_entries {
-        let title = entry.title.map_or_else(
-            || entry.id.clone(),
-            |t| t.content,
-        );
+        let title = entry.title.map_or_else(|| entry.id.clone(), |t| t.content);
 
         // Extract GitHub URL: prefer rel="related" links pointing to github.com,
         // then fall back to any link pointing to github.com.
@@ -257,7 +264,10 @@ mod tests {
             "https://github.com/owner1/repo-alpha"
         );
         assert_eq!(entries[0].source_name, "test-feed");
-        assert_eq!(entries[0].description.as_deref(), Some("A great alpha tool"));
+        assert_eq!(
+            entries[0].description.as_deref(),
+            Some("A great alpha tool")
+        );
         assert!(entries[0].published.is_some());
 
         assert_eq!(entries[1].title, "repo-beta");
@@ -315,6 +325,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn all_feeds_failing_returns_error() {
+        let feeds = vec![FeedConfig {
+            url: "http://127.0.0.1:1/missing.xml".into(),
+            name: Some("broken".into()),
+            limit: None,
+        }];
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let source = RssSource::new(feeds, client);
+        let err = source.fetch().await.unwrap_err();
+        assert!(
+            matches!(err, crate::infra::error::SourceError::AllFailed(_)),
+            "expected AllFailed, got {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn extracts_github_url_from_related_link() {
         let links = vec![
             feed_rs::model::Link {
@@ -366,9 +395,6 @@ mod tests {
         }];
 
         let result = extract_github_url(&links);
-        assert_eq!(
-            result.unwrap().as_str(),
-            "https://github.com/fallback/repo"
-        );
+        assert_eq!(result.unwrap().as_str(), "https://github.com/fallback/repo");
     }
 }

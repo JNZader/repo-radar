@@ -108,7 +108,11 @@ async fn fetch_subreddits(
 
         match fetch_single_subreddit(base_url, sub, limit, client).await {
             Ok(entries) => {
-                info!(subreddit = sub, count = entries.len(), "Reddit entries found");
+                info!(
+                    subreddit = sub,
+                    count = entries.len(),
+                    "Reddit entries found"
+                );
                 all_entries.extend(entries);
             }
             Err(e) => {
@@ -184,17 +188,17 @@ fn extract_github_entry_from_post(post: &RedditPost) -> Option<FeedEntry> {
         return None;
     }
 
-    let segments: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
 
     if segments.len() < 2 {
         return None;
     }
 
-    let repo_url =
-        Url::parse(&format!("https://github.com/{}/{}", segments[0], segments[1])).ok()?;
+    let repo_url = Url::parse(&format!(
+        "https://github.com/{}/{}",
+        segments[0], segments[1]
+    ))
+    .ok()?;
 
     let published = post
         .created_utc
@@ -303,9 +307,7 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/r/rust/hot.json"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(sample_reddit_listing()),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_reddit_listing()))
             .mount(&server)
             .await;
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::domain::compare::{CompareError, CompareResult, ComparedIdea, CompareService};
+use crate::domain::compare::{CompareError, CompareResult, CompareService, ComparedIdea};
 use crate::domain::model::KbAnalysis;
 
 // ---------------------------------------------------------------------------
@@ -191,7 +191,9 @@ impl LlmCompareService {
                 role: "user",
                 content: prompt,
             }],
-            response_format: ResponseFormat { kind: "json_object" },
+            response_format: ResponseFormat {
+                kind: "json_object",
+            },
             temperature: 0.2,
         };
 
@@ -213,10 +215,9 @@ impl LlmCompareService {
             )));
         }
 
-        let completion: ChatCompletionResponse = response
-            .json()
-            .await
-            .map_err(|e| CompareError::LlmError(format!("failed to parse completion response: {e}")))?;
+        let completion: ChatCompletionResponse = response.json().await.map_err(|e| {
+            CompareError::LlmError(format!("failed to parse completion response: {e}"))
+        })?;
 
         let content = completion
             .choices
@@ -387,9 +388,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                &valid_ideas_json(3),
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(make_completion_body(&valid_ideas_json(3))),
+            )
             .mount(&server)
             .await;
 
@@ -438,9 +440,10 @@ mod tests {
         // First call: invalid JSON
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                "not valid json at all",
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(make_completion_body("not valid json at all")),
+            )
             .up_to_n_times(1)
             .mount(&server)
             .await;
@@ -448,9 +451,10 @@ mod tests {
         // Second call: valid JSON
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                &valid_ideas_json(1),
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(make_completion_body(&valid_ideas_json(1))),
+            )
             .mount(&server)
             .await;
 
@@ -473,9 +477,9 @@ mod tests {
         // Both calls return invalid JSON
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                "still not json",
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(make_completion_body("still not json")),
+            )
             .mount(&server)
             .await;
 

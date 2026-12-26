@@ -163,9 +163,7 @@ impl GithubReadmeFetcher {
         let meta = self.get_repo_metadata(&owner, &repo, &repo_label).await?;
 
         // -- Fetch README (404 is not an error) ---------------------------------
-        let readme_text = self
-            .get_readme(&owner, &repo, &repo_label)
-            .await?;
+        let readme_text = self.get_readme(&owner, &repo, &repo_label).await?;
 
         // -- Build context string -----------------------------------------------
         let context = build_context_string(&meta, readme_text.as_deref());
@@ -235,10 +233,12 @@ impl GithubReadmeFetcher {
             });
         }
 
-        resp.json::<RepoMetadata>().await.map_err(|e| KbError::LlmRequest {
-            repo: repo_label.to_owned(),
-            reason: format!("failed to parse repo metadata: {e}"),
-        })
+        resp.json::<RepoMetadata>()
+            .await
+            .map_err(|e| KbError::LlmRequest {
+                repo: repo_label.to_owned(),
+                reason: format!("failed to parse repo metadata: {e}"),
+            })
     }
 
     /// Returns `Ok(Some(text))` on success, `Ok(None)` on 404.
@@ -314,9 +314,10 @@ fn build_context_string(meta: &RepoMetadata, readme: Option<&str>) -> String {
     parts.push(format!("Repository: {}/{}", meta.owner.login, meta.name));
 
     if let Some(desc) = &meta.description
-        && !desc.is_empty() {
-            parts.push(format!("Description: {desc}"));
-        }
+        && !desc.is_empty()
+    {
+        parts.push(format!("Description: {desc}"));
+    }
 
     if !meta.topics.is_empty() {
         parts.push(format!("Topics: {}", meta.topics.join(", ")));
@@ -329,9 +330,10 @@ fn build_context_string(meta: &RepoMetadata, readme: Option<&str>) -> String {
     parts.push(format!("Stars: {}", meta.stargazers_count));
 
     if let Some(readme_text) = readme
-        && !readme_text.trim().is_empty() {
-            parts.push(format!("\n--- README ---\n{readme_text}"));
-        }
+        && !readme_text.trim().is_empty()
+    {
+        parts.push(format!("\n--- README ---\n{readme_text}"));
+    }
 
     parts.join("\n")
 }
@@ -375,8 +377,7 @@ mod tests {
 
     #[test]
     fn parse_github_url_shorthand() {
-        let (owner, repo) =
-            GithubReadmeFetcher::parse_github_url("tokio-rs/tokio").unwrap();
+        let (owner, repo) = GithubReadmeFetcher::parse_github_url("tokio-rs/tokio").unwrap();
         assert_eq!(owner, "tokio-rs");
         assert_eq!(repo, "tokio");
     }

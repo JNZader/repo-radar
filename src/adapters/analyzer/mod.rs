@@ -16,7 +16,10 @@ pub use self::repoforge::RepoforgeAnalyzer;
 pub struct NoopAnalyzer;
 
 impl Analyzer for NoopAnalyzer {
-    fn analyze(&self, candidates: Vec<RepoCandidate>) -> impl Future<Output = Result<Vec<AnalysisResult>, AnalyzerError>> + Send {
+    fn analyze(
+        &self,
+        candidates: Vec<RepoCandidate>,
+    ) -> impl Future<Output = Result<Vec<AnalysisResult>, AnalyzerError>> + Send {
         async {
             Ok(candidates
                 .into_iter()
@@ -39,7 +42,10 @@ pub enum AnalyzerAdapter {
 }
 
 impl Analyzer for AnalyzerAdapter {
-    fn analyze(&self, candidates: Vec<RepoCandidate>) -> impl Future<Output = Result<Vec<AnalysisResult>, AnalyzerError>> + Send {
+    fn analyze(
+        &self,
+        candidates: Vec<RepoCandidate>,
+    ) -> impl Future<Output = Result<Vec<AnalysisResult>, AnalyzerError>> + Send {
         async move {
             match self {
                 Self::Noop(a) => a.analyze(candidates).await,

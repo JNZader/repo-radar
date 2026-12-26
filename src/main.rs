@@ -24,7 +24,7 @@ use repo_radar::cli::{Cli, Command, ConfigAction};
 use repo_radar::collect::{
     BotFlags, apply_bot_ranking, build_source, collector_analyzer_config, drop_ignored_cached,
     filter_ignored_results, ingest_source, mark_results_seen, merged_own_repos,
-    persist_results_to_kb, render_stdout, resolve_kb_path,
+    persist_results_to_kb, render_stdout_with_sources, resolve_kb_path,
 };
 use repo_radar::config::{config_path, load_config, write_default_config};
 use repo_radar::domain::compare::CompareService;
@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
             max_per_repo,
             ref format,
             stdout,
+            no_mark_seen,
         } => {
             handle_scan(
                 cli.config.as_deref(),
@@ -100,6 +101,7 @@ async fn main() -> Result<()> {
                     max_per_repo,
                     format: format.map(|f| f.as_str().to_string()),
                     stdout,
+                    no_mark_seen,
                 },
             )
             .await?
@@ -115,6 +117,7 @@ async fn main() -> Result<()> {
             max_per_repo,
             ref format,
             stdout,
+            no_mark_seen,
         } => {
             handle_ingest(
                 cli.config.as_deref(),
@@ -129,9 +132,16 @@ async fn main() -> Result<()> {
                     max_per_repo,
                     format: format.map(|f| f.as_str().to_string()),
                     stdout,
+                    no_mark_seen,
                 },
             )
             .await?
+        }
+        Command::MarkSeen {
+            ref urls,
+            ref input,
+        } => {
+            handle_mark_seen(cli.config.as_deref(), urls, input.as_deref())?;
         }
         Command::Feedback {
             ref url,
@@ -385,7 +395,7 @@ async fn handle_scan(
     )
     .with_analyzer_config(scan_analyzer)
     .with_own_repos(own_repos)
-    .with_persist_seen(!flags.ranking_requested());
+    .with_persist_seen(flags.persist_seen_in_pipeline());
 
     let (report, results) = if accumulate {
         use repo_radar::kb_pipeline::build_kb_pipeline;
@@ -443,7 +453,7 @@ async fn handle_scan(
         cached.clone()
     };
 
-    if flags.ranking_requested() {
+    if flags.should_mark_ranked_seen() {
         let seen_path = config.general.data_dir.join("seen.json");
         let mut seen = SeenStore::load(&seen_path).into_diagnostic()?;
         mark_results_seen(&mut seen, &output);
@@ -465,7 +475,8 @@ async fn handle_scan(
 
     if flags.wants_stdout() {
         let format = flags.output_format(&config.reporter.format);
-        let rendered = render_stdout(&output, format).map_err(|e| miette::miette!("{e}"))?;
+        let rendered = render_stdout_with_sources(&output, format, &report.source_status)
+            .map_err(|e| miette::miette!("{e}"))?;
         println!("{rendered}");
         eprintln!("Scan complete: {report}");
     } else {
@@ -1173,7 +1184,7 @@ async fn handle_ingest(
     )
     .with_analyzer_config(ingest_analyzer)
     .with_own_repos(own_repos)
-    .with_persist_seen(!flags.ranking_requested());
+    .with_persist_seen(flags.persist_seen_in_pipeline());
 
     let (report, results) = pipeline.run().await.into_diagnostic()?;
 
@@ -1186,7 +1197,7 @@ async fn handle_ingest(
     let ranked = apply_bot_ranking(cached, &flags, &seen_before, Some(&kb))
         .map_err(|e| miette::miette!("{e}"))?;
 
-    if flags.ranking_requested() {
+    if flags.should_mark_ranked_seen() {
         let seen_path = config.general.data_dir.join("seen.json");
         let mut seen = SeenStore::load(&seen_path).into_diagnostic()?;
         mark_results_seen(&mut seen, &ranked);
@@ -1195,11 +1206,79 @@ async fn handle_ingest(
 
     if flags.wants_stdout() || flags.format.is_none() {
         let format = flags.output_format("json");
-        let rendered = render_stdout(&ranked, format).map_err(|e| miette::miette!("{e}"))?;
+        let rendered = render_stdout_with_sources(&ranked, format, &report.source_status)
+            .map_err(|e| miette::miette!("{e}"))?;
         println!("{rendered}");
         eprintln!("Ingest complete: {report}");
     }
 
+    Ok(())
+}
+
+fn handle_mark_seen(
+    config_path_override: Option<&std::path::Path>,
+    urls: &[String],
+    input: Option<&str>,
+) -> Result<()> {
+    let config = load_config(config_path_override).into_diagnostic()?;
+    let mut collected: Vec<String> = urls.to_vec();
+
+    if let Some(input) = input {
+        const MAX_MARK_SEEN_BYTES: usize = 10 * 1024 * 1024;
+        let raw = if input == "-" {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .take((MAX_MARK_SEEN_BYTES as u64) + 1)
+                .read_to_end(&mut buf)
+                .into_diagnostic()?;
+            if buf.len() > MAX_MARK_SEEN_BYTES {
+                return Err(miette::miette!(
+                    "mark-seen input exceeds {MAX_MARK_SEEN_BYTES} bytes"
+                ));
+            }
+            String::from_utf8(buf)
+                .map_err(|e| miette::miette!("mark-seen input is not UTF-8: {e}"))?
+        } else {
+            std::fs::read_to_string(input).into_diagnostic()?
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                collected.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        return Err(miette::miette!(
+            "mark-seen requires at least one URL argument or --input"
+        ));
+    }
+
+    let mut invalid = Vec::new();
+    let mut valid = Vec::new();
+    for url in collected {
+        if repo_radar::infra::url_norm::normalize_repo_url(&url).is_some() {
+            valid.push(url);
+        } else {
+            invalid.push(url);
+        }
+    }
+    if !invalid.is_empty() {
+        return Err(miette::miette!(
+            "mark-seen URL is not a valid URL: {}",
+            invalid.join(", ")
+        ));
+    }
+
+    let seen_path = config.general.data_dir.join("seen.json");
+    let store = SeenStore::merge_urls(&seen_path, &valid).into_diagnostic()?;
+    println!(
+        "Marked {} URL(s) as seen ({} total)",
+        valid.len(),
+        store.len()
+    );
     Ok(())
 }
 

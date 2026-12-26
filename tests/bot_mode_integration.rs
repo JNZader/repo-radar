@@ -895,3 +895,404 @@ fn feedback_rejects_invalid_url() {
         .unwrap();
     assert!(!output.status.success());
 }
+
+fn write_sources_config(dir: &TempDir, sources_toml: &str) -> std::path::PathBuf {
+    let config = dir.path().join("config.toml");
+    let data_dir = dir.path().join("data");
+    let kb = dir.path().join("kb.sqlite");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[general]
+data_dir = "{}"
+log_level = "info"
+
+[filter]
+min_stars = 0
+exclude_forks = false
+exclude_archived = false
+
+[reporter]
+output_dir = "{}"
+format = "markdown"
+
+[kb]
+db_path = "{}"
+
+{sources_toml}
+"#,
+            data_dir.display(),
+            dir.path().join("output").display(),
+            kb.display()
+        ),
+    )
+    .unwrap();
+    config
+}
+
+#[test]
+fn scan_all_sources_fail_exits_nonzero_and_keeps_stdout_clean() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_sources_config(
+        &tmp,
+        r#"
+[[sources]]
+type = "rss"
+url = "http://127.0.0.1:1/a.xml"
+name = "broken-a"
+
+[[sources]]
+type = "rss"
+url = "http://127.0.0.1:1/b.xml"
+name = "broken-b"
+"#,
+    );
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "total source outage must be distinguishable from an empty delta"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.trim().is_empty()
+            || serde_json::from_str::<serde_json::Value>(stdout.trim())
+                .ok()
+                .and_then(|v| v.get("items").cloned())
+                .is_none(),
+        "stdout must stay clean on total outage, got: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("all enabled sources failed") || stderr.contains("source stage failed"),
+        "stderr must explain the outage: {stderr}"
+    );
+}
+
+#[test]
+fn scan_partial_source_failure_still_succeeds_with_status_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_sources_config(
+        &tmp,
+        r#"
+[[sources]]
+type = "huggingface"
+kinds = ["models"]
+limit = 3
+
+[[sources]]
+type = "rss"
+url = "http://127.0.0.1:1/dead.xml"
+name = "dead-feed"
+"#,
+    );
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert!(
+        json["sources_ok"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("huggingface")),
+        "successful sources must be listed: {json}"
+    );
+    assert!(
+        json["sources_failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["source"].as_str() == Some("rss")),
+        "failed sources must be listed: {json}"
+    );
+}
+
+#[test]
+fn ingest_no_mark_seen_then_mark_seen_controls_only_new_delta() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let input = tmp.path().join("urls.txt");
+    std::fs::write(&input, "https://github.com/tokio-rs/tokio\n").unwrap();
+
+    let first = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "manual",
+            "--input",
+            input.to_str().unwrap(),
+            "--only-new",
+            "--no-mark-seen",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&first.stdout).trim()).unwrap();
+    assert_eq!(json["count"], 1, "first emit must succeed: {json}");
+
+    let second = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "manual",
+            "--input",
+            input.to_str().unwrap(),
+            "--only-new",
+            "--no-mark-seen",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    let json_second: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&second.stdout).trim()).unwrap();
+    assert_eq!(
+        json_second["count"], 1,
+        "--no-mark-seen must leave the URL unseen: {json_second}"
+    );
+
+    let marked = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "mark-seen",
+            "https://github.com/tokio-rs/tokio",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        marked.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&marked.stderr)
+    );
+
+    let third = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "manual",
+            "--input",
+            input.to_str().unwrap(),
+            "--only-new",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(third.status.success());
+    let json_third: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&third.stdout).trim()).unwrap();
+    assert_eq!(
+        json_third["count"], 0,
+        "mark-seen must suppress the URL on the next --only-new run: {json_third}"
+    );
+}
+
+#[test]
+fn mark_seen_accepts_stdin_urls() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let mut child = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "mark-seen",
+            "--input",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"https://github.com/rust-lang/rust\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let input = tmp.path().join("urls.txt");
+    std::fs::write(&input, "https://github.com/rust-lang/rust\n").unwrap();
+    let ingest = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "manual",
+            "--input",
+            input.to_str().unwrap(),
+            "--only-new",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(ingest.status.success());
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&ingest.stdout).trim()).unwrap();
+    assert_eq!(json["count"], 0, "stdin mark-seen must persist: {json}");
+}
+
+#[test]
+fn concurrent_ingest_mark_seen_does_not_lose_urls() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let config_a = config.clone();
+    let config_b = config.clone();
+
+    let a = std::thread::spawn(move || {
+        isolated_cmd()
+            .args([
+                "--config",
+                config_a.to_str().unwrap(),
+                "mark-seen",
+                "https://github.com/owner/alpha",
+            ])
+            .output()
+            .unwrap()
+    });
+    let b = std::thread::spawn(move || {
+        isolated_cmd()
+            .args([
+                "--config",
+                config_b.to_str().unwrap(),
+                "mark-seen",
+                "https://github.com/owner/beta",
+            ])
+            .output()
+            .unwrap()
+    });
+    let out_a = a.join().unwrap();
+    let out_b = b.join().unwrap();
+    assert!(
+        out_a.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(
+        out_b.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+
+    let seen_path = tmp.path().join("data").join("seen.json");
+    let content = std::fs::read_to_string(&seen_path).unwrap();
+    assert!(
+        content.contains("https://github.com/owner/alpha"),
+        "alpha must survive concurrent mark-seen: {content}"
+    );
+    assert!(
+        content.contains("https://github.com/owner/beta"),
+        "beta must survive concurrent mark-seen: {content}"
+    );
+}
+
+#[test]
+fn scan_cross_source_duplicate_repo_appears_once() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_sources_config(
+        &tmp,
+        r#"
+[[sources]]
+type = "huggingface"
+kinds = ["models"]
+limit = 3
+
+[[sources]]
+type = "huggingface"
+kinds = ["models"]
+limit = 3
+"#,
+    );
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    let items = json["items"].as_array().unwrap();
+    let mut urls: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["analysis"]["candidate"]["entry"]["repo_url"].as_str())
+        .collect();
+    urls.sort();
+    let mut unique = urls.clone();
+    unique.dedup();
+    assert_eq!(
+        urls.len(),
+        unique.len(),
+        "the same repo from two sources must not occupy two slots: {json}"
+    );
+    assert!(
+        json["count"].as_u64().unwrap() >= 1,
+        "deduped scan must still emit items: {json}"
+    );
+}

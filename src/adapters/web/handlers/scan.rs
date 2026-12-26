@@ -8,8 +8,8 @@ use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
 use futures_util::stream::{self, Stream};
 use serde_json::json;
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
 use tracing::{error, info};
 
 use crate::adapters::analyzer::{AnalyzerAdapter, NoopAnalyzer, RepoforgeAnalyzer};
@@ -19,8 +19,8 @@ use crate::adapters::crossref::{CrossRefAdapter, NoopCrossRef};
 use crate::adapters::filter::{FilterAdapter, GitHubMetadataFilter, NoopFilter};
 use crate::adapters::reporter::{NoopReporter, ReporterAdapter};
 use crate::adapters::source::{NoopSource, RssSource, SourceAdapter};
-use crate::adapters::web::state::ScanStatus;
 use crate::adapters::web::AppState;
+use crate::adapters::web::state::ScanStatus;
 use crate::config::AppConfig;
 use crate::infra::cache::RepoCache;
 use crate::infra::seen::SeenStore;
@@ -170,10 +170,9 @@ async fn run_pipeline(
     // CrossRef: GitHub if username configured, otherwise Noop
     let crossref = if let Some(ref username) = config.crossref.github_username {
         let gh_crossref =
-            GitHubCrossRef::new(username.clone(), config.general.github_token.as_deref())
-                .map_err(|e| {
-                    crate::infra::error::PipelineError::Config(format!("crossref: {e}"))
-                })?;
+            GitHubCrossRef::new(username.clone(), config.general.github_token.as_deref()).map_err(
+                |e| crate::infra::error::PipelineError::Config(format!("crossref: {e}")),
+            )?;
         CrossRefAdapter::GitHub(Box::new(gh_crossref))
     } else {
         CrossRefAdapter::Noop(NoopCrossRef)
@@ -218,22 +217,20 @@ pub async fn scan_events(
         }))
     } else {
         let rx = state.progress_tx.subscribe();
-        Box::pin(
-            BroadcastStream::new(rx).filter_map(|result| match result {
-                Ok(progress) => {
-                    let event_type = match progress.stage.as_str() {
-                        "complete" => "complete",
-                        "error" => "error",
-                        _ => "progress",
-                    };
-                    let data = serde_json::to_string(&progress).unwrap_or_default();
-                    Some(Ok::<_, Infallible>(
-                        Event::default().event(event_type).data(data),
-                    ))
-                }
-                Err(_) => None, // Lagged or closed — skip
-            }),
-        )
+        Box::pin(BroadcastStream::new(rx).filter_map(|result| match result {
+            Ok(progress) => {
+                let event_type = match progress.stage.as_str() {
+                    "complete" => "complete",
+                    "error" => "error",
+                    _ => "progress",
+                };
+                let data = serde_json::to_string(&progress).unwrap_or_default();
+                Some(Ok::<_, Infallible>(
+                    Event::default().event(event_type).data(data),
+                ))
+            }
+            Err(_) => None, // Lagged or closed — skip
+        }))
     };
 
     Sse::new(event_stream).keep_alive(KeepAlive::default())

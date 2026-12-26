@@ -120,20 +120,17 @@ fn load_scan(
         Box::new((StatusCode::INTERNAL_SERVER_ERROR, Html(html)).into_response())
     })?;
 
-    let meta = scans
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| {
-            let tmpl = ErrorTemplate {
-                status_code: 404,
-                title: "Scan Not Found".to_string(),
-                message: format!("Scan '{id}' does not exist."),
-            };
-            let html = tmpl
-                .render()
-                .unwrap_or_else(|_| "<h1>404 Not Found</h1>".to_string());
-            Box::new((StatusCode::NOT_FOUND, Html(html)).into_response())
-        })?;
+    let meta = scans.into_iter().find(|s| s.id == id).ok_or_else(|| {
+        let tmpl = ErrorTemplate {
+            status_code: 404,
+            title: "Scan Not Found".to_string(),
+            message: format!("Scan '{id}' does not exist."),
+        };
+        let html = tmpl
+            .render()
+            .unwrap_or_else(|_| "<h1>404 Not Found</h1>".to_string());
+        Box::new((StatusCode::NOT_FOUND, Html(html)).into_response())
+    })?;
 
     let results = state.scan_store.load(id).map_err(|e| {
         let tmpl = ErrorTemplate {
@@ -156,7 +153,9 @@ mod tests {
     use crate::adapters::web::router;
     use crate::adapters::web::state::ScanStatus;
     use crate::config::AppConfig;
-    use crate::domain::model::{AnalysisResult, CrossRefResult, FeedEntry, RepoCandidate, RepoMatch};
+    use crate::domain::model::{
+        AnalysisResult, CrossRefResult, FeedEntry, RepoCandidate, RepoMatch,
+    };
     use axum::body::Body;
     use axum::http::Request;
     use chrono::Utc;
@@ -214,7 +213,9 @@ mod tests {
 
         let meta_a = store.save(&[make_result("repo-a", 0.5)]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let meta_b = store.save(&[make_result("repo-a", 0.7), make_result("repo-b", 0.8)]).unwrap();
+        let meta_b = store
+            .save(&[make_result("repo-a", 0.7), make_result("repo-b", 0.8)])
+            .unwrap();
 
         let state = AppState {
             config: AppConfig::default(),
@@ -275,14 +276,22 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
         assert!(json["new_repos"].is_array(), "should have new_repos array");
-        assert!(json["removed_repos"].is_array(), "should have removed_repos array");
-        assert!(json["changed_repos"].is_array(), "should have changed_repos array");
+        assert!(
+            json["removed_repos"].is_array(),
+            "should have removed_repos array"
+        );
+        assert!(
+            json["changed_repos"].is_array(),
+            "should have changed_repos array"
+        );
 
         // repo-b is new in B
         let new_repos = json["new_repos"].as_array().unwrap();
         assert_eq!(new_repos.len(), 1);
         assert_eq!(
-            new_repos[0]["analysis"]["candidate"]["repo_name"].as_str().unwrap(),
+            new_repos[0]["analysis"]["candidate"]["repo_name"]
+                .as_str()
+                .unwrap(),
             "repo-b"
         );
 
@@ -318,12 +327,7 @@ mod tests {
         let app = router(state);
 
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/diff")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/diff").body(Body::empty()).unwrap())
             .await
             .unwrap();
 

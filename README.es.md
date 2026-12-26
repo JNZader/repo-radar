@@ -49,7 +49,7 @@ repo-radar scan
 
 ## Comandos de la CLI
 
-Subcomandos disponibles: `scan`, `ingest`, `feedback`, `report`, `ideas`, `diff`, `compare`, `serve`, `config`.
+Subcomandos disponibles: `scan`, `ingest`, `mark-seen`, `feedback`, `report`, `ideas`, `diff`, `compare`, `serve`, `config`.
 
 ### `scan`
 
@@ -74,7 +74,8 @@ Flags:
 - `--max-per-repo <N>` — conserva como máximo `N` ítems del ranking que compartan el mismo repositorio base (`N` ≥ 1), para que varios tags de release de un mismo repo no llenen `--top`. Se aplica en orden de puntuación antes de `--top`.
 - `--min-score <f64>` — descarta ítems por debajo de este umbral de relevancia.
 - `--format <json|markdown|console>` — formato usado al imprimir el ranking.
-- `--stdout` — imprime el ranking filtrado en stdout. Los logs van a stderr para que `--format json --stdout` sea JSON válido. Un delta vacío sigue emitiendo JSON con `"items": []` y código de salida 0.
+- `--stdout` — imprime el ranking filtrado en stdout. Los logs van a stderr para que `--format json --stdout` sea JSON válido. Un delta vacío sigue emitiendo JSON con `"items": []` y código de salida 0. El JSON también incluye `sources_ok` y `sources_failed`. Si fallan todas las fuentes habilitadas, el proceso sale con código distinto de cero y escribe un error claro en stderr.
+- `--no-mark-seen` — corre el pipeline completo y emite el ranking sin escribir en `SeenStore` las URLs recién emitidas. `--only-new` sigue consultando el conjunto ya visto.
 
 ### `ingest`
 
@@ -84,7 +85,19 @@ Pasa URLs descubiertas fuera de los feeds (por ejemplo enlaces de GitHub recogid
 repo-radar ingest --source x-social --input urls.txt --format json --stdout
 ```
 
-`--input` acepta URLs delimitadas por saltos de línea o un array JSON. Aplican los mismos flags `--only-new`, `--top`, `--max-per-source`, `--max-per-repo`, `--min-score`, `--format` y `--stdout` que en `scan`.
+`--input` acepta URLs delimitadas por saltos de línea o un array JSON. Aplican los mismos flags `--only-new`, `--top`, `--max-per-source`, `--max-per-repo`, `--min-score`, `--format`, `--stdout` y `--no-mark-seen` que en `scan`.
+
+### `mark-seen`
+
+Registra URLs de repositorio en `SeenStore` después de que un bot las haya entregado correctamente. Las URLs se normalizan y se fusionan con una lectura-modificación-escritura bloqueada para que procesos concurrentes de `scan` / `ingest` / `mark-seen` no pierdan entradas.
+
+```sh
+repo-radar mark-seen https://github.com/owner/repo
+printf 'https://github.com/owner/repo\n' | repo-radar mark-seen --input -
+repo-radar scan --only-new --no-mark-seen --format json --stdout
+# entregar el payload y después:
+repo-radar mark-seen --input delivered-urls.txt
+```
 
 ### `feedback`
 

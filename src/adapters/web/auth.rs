@@ -8,11 +8,7 @@ use axum::{
 /// Middleware that validates `Authorization: Bearer <token>` against the configured dashboard token.
 ///
 /// If the token matches, the request proceeds normally. Otherwise, returns 401 Unauthorized.
-pub async fn require_bearer_token(
-    headers: HeaderMap,
-    request: Request,
-    next: Next,
-) -> Response {
+pub async fn require_bearer_token(headers: HeaderMap, request: Request, next: Next) -> Response {
     // The expected token is stored in a request extension by the middleware layer.
     let expected = request
         .extensions()
@@ -46,13 +42,7 @@ pub struct ExpectedToken(pub String);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Router,
-        body::Body,
-        http::Request,
-        middleware,
-        routing::get,
-    };
+    use axum::{Router, body::Body, http::Request, middleware, routing::get};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -118,12 +108,7 @@ mod tests {
         let app = app_with_token("secret123");
 
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
 
@@ -153,12 +138,7 @@ mod tests {
         let app = app_without_token();
 
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
 

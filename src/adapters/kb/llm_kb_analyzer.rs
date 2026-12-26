@@ -156,11 +156,7 @@ impl LlmKbAnalyzer {
     }
 
     /// POST to the LLM completions endpoint with the given prompt.
-    async fn post_prompt(
-        &self,
-        prompt: String,
-        repo_label: &str,
-    ) -> Result<String, KbError> {
+    async fn post_prompt(&self, prompt: String, repo_label: &str) -> Result<String, KbError> {
         let url = format!("{}/v1/chat/completions", self.base_url);
 
         let body = ChatRequest {
@@ -169,7 +165,9 @@ impl LlmKbAnalyzer {
                 role: "user",
                 content: prompt,
             }],
-            response_format: ResponseFormat { kind: "json_object" },
+            response_format: ResponseFormat {
+                kind: "json_object",
+            },
             temperature: 0.2,
         };
 
@@ -217,8 +215,7 @@ impl LlmKbAnalyzer {
     /// Layer 3: `#[serde(default)]` on all `LlmAnalysisOutput` fields.
     fn try_parse(raw: &str) -> Result<LlmAnalysisOutput, String> {
         let stripped = strip_code_fences(raw);
-        serde_json::from_str::<LlmAnalysisOutput>(stripped.trim())
-            .map_err(|e| e.to_string())
+        serde_json::from_str::<LlmAnalysisOutput>(stripped.trim()).map_err(|e| e.to_string())
     }
 }
 
@@ -246,14 +243,10 @@ impl KbAnalyzer for LlmKbAnalyzer {
 
             // Layers 2 & 3: fence stripping + serde defaults.
             match Self::try_parse(&raw) {
-                Ok(output) => {
-                    Ok(map_output_to_analysis(output, &owner, &repo_name))
-                }
+                Ok(output) => Ok(map_output_to_analysis(output, &owner, &repo_name)),
                 Err(first_err) => {
                     // Layer 4: retry once with error feedback.
-                    warn!(
-                        "llm parse failed for {repo_label} (attempt 1): {first_err}; retrying"
-                    );
+                    warn!("llm parse failed for {repo_label} (attempt 1): {first_err}; retrying");
                     let retry_prompt = self.build_retry_prompt(&repo_context, &first_err);
                     let raw2 = self.post_prompt(retry_prompt, &repo_label).await?;
 
@@ -441,7 +434,10 @@ mod tests {
             .await;
 
         let analyzer = LlmKbAnalyzer::new(server.uri(), "test-model".into(), None);
-        let result = analyzer.analyze("some context", "owner", "repo").await.unwrap();
+        let result = analyzer
+            .analyze("some context", "owner", "repo")
+            .await
+            .unwrap();
         assert_eq!(result.what, "A tool");
         assert_eq!(result.status, KbAnalysisStatus::Complete);
         assert!(result.raw_llm_response.is_none());
@@ -453,9 +449,9 @@ mod tests {
         // First call: invalid JSON
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                "not valid json",
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(make_completion_body("not valid json")),
+            )
             .up_to_n_times(1)
             .mount(&server)
             .await;
@@ -479,9 +475,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                "still not json",
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(make_completion_body("still not json")),
+            )
             .mount(&server)
             .await;
 
@@ -499,9 +495,7 @@ mod tests {
         let fenced = "```json\n{\"what\":\"fenced tool\",\"problem\":\"\",\"architecture\":\"\",\"techniques\":[],\"steal\":[],\"uniqueness\":\"\"}\n```";
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(make_completion_body(fenced)),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(fenced)))
             .mount(&server)
             .await;
 
@@ -536,9 +530,10 @@ mod tests {
                 "Authorization",
                 "Bearer secret-token",
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                r#"{"what":"auth test"}"#,
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(make_completion_body(r#"{"what":"auth test"}"#)),
+            )
             .mount(&server)
             .await;
 
@@ -565,7 +560,10 @@ mod tests {
             .await;
 
         let analyzer = LlmKbAnalyzer::new(server.uri(), "test-model".into(), None);
-        let result = analyzer.analyze("some export content", "owner", "repo").await.unwrap();
+        let result = analyzer
+            .analyze("some export content", "owner", "repo")
+            .await
+            .unwrap();
 
         assert_eq!(result.what, "Repo Scanner");
         assert_eq!(result.problem, "Discover repos");
@@ -585,9 +583,9 @@ mod tests {
         let fenced_content = "```json\n{\"what\":\"fenced tool\",\"problem\":\"none\",\"architecture\":\"flat\",\"techniques\":[],\"steal\":[],\"uniqueness\":\"unique\"}\n```";
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                make_completion_body(fenced_content),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(make_completion_body(fenced_content)),
+            )
             .mount(&server)
             .await;
 
@@ -603,9 +601,10 @@ mod tests {
         // First call returns invalid JSON
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                "this is not json at all",
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(make_completion_body("this is not json at all")),
+            )
             .up_to_n_times(1)
             .mount(&server)
             .await;
@@ -630,9 +629,9 @@ mod tests {
         // Both calls return invalid JSON
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(make_completion_body(
-                "not json at all",
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(make_completion_body("not json at all")),
+            )
             .mount(&server)
             .await;
 

@@ -18,7 +18,10 @@ use repo_radar::domain::source::Source;
 #[tokio::test]
 async fn noop_source_returns_empty_vec() {
     let source = NoopSource;
-    let result = source.fetch().await.expect("NoopSource.fetch() should succeed");
+    let result = source
+        .fetch()
+        .await
+        .expect("NoopSource.fetch() should succeed");
     assert!(result.is_empty(), "NoopSource must return an empty vec");
 }
 
@@ -68,7 +71,10 @@ async fn noop_reporter_succeeds() {
 #[tokio::test]
 async fn source_adapter_enum_dispatches_to_noop() {
     let adapter = SourceAdapter::Noop(NoopSource);
-    let result = adapter.fetch().await.expect("SourceAdapter::Noop.fetch() should succeed");
+    let result = adapter
+        .fetch()
+        .await
+        .expect("SourceAdapter::Noop.fetch() should succeed");
     assert!(result.is_empty());
 }
 

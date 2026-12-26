@@ -3,9 +3,7 @@ use axum::extract::State;
 use axum::response::Html;
 
 use crate::adapters::web::AppState;
-use crate::adapters::web::templates::{
-    DashboardStats, DashboardTemplate, collect_languages,
-};
+use crate::adapters::web::templates::{DashboardStats, DashboardTemplate, collect_languages};
 
 /// GET / — render the main dashboard page.
 pub async fn index(State(state): State<AppState>) -> Html<String> {
@@ -19,8 +17,8 @@ pub async fn index(State(state): State<AppState>) -> Html<String> {
 
     let chart_relevance_json = serde_json::to_string(&stats.relevance_buckets)
         .unwrap_or_else(|_| "[0,0,0,0,0]".to_string());
-    let chart_languages_json = serde_json::to_string(&stats.top_languages)
-        .unwrap_or_else(|_| "[]".to_string());
+    let chart_languages_json =
+        serde_json::to_string(&stats.top_languages).unwrap_or_else(|_| "[]".to_string());
 
     let tmpl = DashboardTemplate {
         results,
@@ -35,7 +33,8 @@ pub async fn index(State(state): State<AppState>) -> Html<String> {
         chart_languages_json,
     };
 
-    Html(tmpl.render().unwrap_or_else(|e| {
-        format!("<h1>Template error</h1><p>{e}</p>")
-    }))
+    Html(
+        tmpl.render()
+            .unwrap_or_else(|e| format!("<h1>Template error</h1><p>{e}</p>")),
+    )
 }

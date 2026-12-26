@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::feedback::{ScoreWeights, combined_multiplier};
 use crate::domain::model::CrossRefResult;
+use crate::domain::source::{SourceFailure, SourceFetchStatus};
 use crate::infra::url_norm::{base_repo_identity, normalize_parsed_url, url_matches_ignore};
 
 /// Options that shape bot-facing ranked output.
@@ -22,6 +23,10 @@ pub struct BotOutput {
     pub generated_at: String,
     pub count: usize,
     pub items: Vec<CrossRefResult>,
+    #[serde(default)]
+    pub sources_ok: Vec<String>,
+    #[serde(default)]
+    pub sources_failed: Vec<SourceFailure>,
 }
 
 /// Relevance used for ranking: the strongest of cross-ref, semantic, and analysis scores.
@@ -140,10 +145,21 @@ fn apply_diversity_caps(
 /// Build a stable JSON payload, including the empty-items case.
 #[must_use]
 pub fn bot_output(items: Vec<CrossRefResult>) -> BotOutput {
+    bot_output_with_sources(items, &SourceFetchStatus::default())
+}
+
+/// Build a JSON payload that also reports per-source fetch outcomes.
+#[must_use]
+pub fn bot_output_with_sources(
+    items: Vec<CrossRefResult>,
+    status: &SourceFetchStatus,
+) -> BotOutput {
     BotOutput {
         generated_at: chrono::Utc::now().to_rfc3339(),
         count: items.len(),
         items,
+        sources_ok: status.sources_ok.clone(),
+        sources_failed: status.sources_failed.clone(),
     }
 }
 

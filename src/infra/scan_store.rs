@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::domain::model::CrossRefResult;
+use crate::infra::atomic::atomic_write;
 use crate::infra::error::PipelineError;
 
 /// Metadata about a stored scan (without the full results payload).
@@ -53,7 +54,13 @@ impl ScanResultStore {
         })?;
 
         let now = Utc::now();
-        let id = now.format("%Y%m%d-%H%M%S-%3f").to_string();
+        static SCAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SCAN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!(
+            "{}-{}-{seq}",
+            now.format("%Y%m%d-%H%M%S-%3f"),
+            std::process::id()
+        );
         let meta = ScanMeta {
             id: id.clone(),
             scanned_at: now,
@@ -69,13 +76,8 @@ impl ScanResultStore {
             .map_err(|e| PipelineError::Cache(format!("serializing scan results: {e}")))?;
 
         let path = self.dir.join(format!("{id}.json"));
-        let tmp_path = path.with_extension("tmp");
-        std::fs::write(&tmp_path, &json).map_err(|e| {
-            PipelineError::Cache(format!("writing {}: {e}", tmp_path.display()))
-        })?;
-        std::fs::rename(&tmp_path, &path).map_err(|e| {
-            PipelineError::Cache(format!("renaming to {}: {e}", path.display()))
-        })?;
+        atomic_write(&path, json.as_bytes())
+            .map_err(|e| PipelineError::Cache(format!("writing {}: {e}", path.display())))?;
 
         info!(id = %id, count = results.len(), "scan results saved");
         Ok(meta)
@@ -97,11 +99,7 @@ impl ScanResultStore {
 
         let mut metas: Vec<ScanMeta> = entries
             .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .is_some_and(|ext| ext == "json")
-            })
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
             .filter_map(|e| {
                 let content = std::fs::read_to_string(e.path()).ok()?;
                 let file: ScanFile = match serde_json::from_str(&content) {
@@ -134,13 +132,11 @@ impl ScanResultStore {
             )));
         }
 
-        let content = std::fs::read_to_string(&path).map_err(|e| {
-            PipelineError::Cache(format!("reading {}: {e}", path.display()))
-        })?;
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| PipelineError::Cache(format!("reading {}: {e}", path.display())))?;
 
-        let file: ScanFile = serde_json::from_str(&content).map_err(|e| {
-            PipelineError::Cache(format!("parsing {}: {e}", path.display()))
-        })?;
+        let file: ScanFile = serde_json::from_str(&content)
+            .map_err(|e| PipelineError::Cache(format!("parsing {}: {e}", path.display())))?;
 
         Ok(file.results)
     }
@@ -294,5 +290,30 @@ mod tests {
         let store = ScanResultStore::new(results_dir);
         let scans = store.list().unwrap();
         assert!(scans.is_empty());
+    }
+
+    #[test]
+    fn concurrent_saves_use_unique_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScanResultStore::new(dir.path().join("results"));
+        let store_a = store.clone();
+        let store_b = store.clone();
+        let a = std::thread::spawn(move || store_a.save(&[sample_result("alpha")]).unwrap());
+        let b = std::thread::spawn(move || store_b.save(&[sample_result("beta")]).unwrap());
+        let meta_a = a.join().unwrap();
+        let meta_b = b.join().unwrap();
+        assert_ne!(meta_a.id, meta_b.id);
+        assert_eq!(store.load(&meta_a.id).unwrap().len(), 1);
+        assert_eq!(store.load(&meta_b.id).unwrap().len(), 1);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("results"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.path()
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+            })
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

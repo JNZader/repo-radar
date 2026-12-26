@@ -13,7 +13,7 @@ use std::pin::Pin;
 use tracing::info;
 
 use crate::domain::model::FeedEntry;
-use crate::domain::source::Source;
+use crate::domain::source::{Source, SourceFailure, SourceFetchStatus};
 use crate::infra::error::SourceError;
 
 pub use self::github_skills::GitHubSkillsSource;
@@ -116,17 +116,28 @@ impl Source for SourceAdapter {
             Self::Scripted(s) => s.name(),
         }
     }
+
+    fn fetch_status(&self) -> SourceFetchStatus {
+        match self {
+            Self::Multi(s) => s.fetch_status(),
+            other => SourceFetchStatus::single_ok(other.name()),
+        }
+    }
 }
 
 /// Aggregates multiple `SourceAdapter` instances, merging their results.
 pub struct MultiSource {
     sources: Vec<SourceAdapter>,
+    last_status: std::sync::Mutex<SourceFetchStatus>,
 }
 
 impl MultiSource {
     #[must_use]
     pub fn new(sources: Vec<SourceAdapter>) -> Self {
-        Self { sources }
+        Self {
+            sources,
+            last_status: std::sync::Mutex::new(SourceFetchStatus::default()),
+        }
     }
 }
 
@@ -139,21 +150,52 @@ impl Source for MultiSource {
                 match source.fetch().await {
                     Ok(entries) => {
                         info!(source = source.name(), count = entries.len(), "entries fetched");
-                        entries
+                        Ok((source.name().to_string(), entries))
                     }
                     Err(e) => {
                         tracing::warn!(source = source.name(), error = %e, "source failed, skipping");
-                        Vec::new()
+                        Err(SourceFailure {
+                            source: source.name().to_string(),
+                            error: e.to_string(),
+                        })
                     }
                 }
             });
-            let batches = futures_util::future::join_all(fetches).await;
-            Ok(batches.into_iter().flatten().collect())
+            let outcomes = futures_util::future::join_all(fetches).await;
+            let mut status = SourceFetchStatus::default();
+            let mut entries = Vec::new();
+            for outcome in outcomes {
+                match outcome {
+                    Ok((name, batch)) => {
+                        status.sources_ok.push(name);
+                        entries.extend(batch);
+                    }
+                    Err(failure) => status.sources_failed.push(failure),
+                }
+            }
+            {
+                let mut slot = self
+                    .last_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = status.clone();
+            }
+            if status.all_failed() {
+                return Err(SourceError::AllFailed(status.failure_summary()));
+            }
+            Ok(entries)
         }
     }
 
     fn name(&self) -> &'static str {
         "multi"
+    }
+
+    fn fetch_status(&self) -> SourceFetchStatus {
+        self.last_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -247,6 +289,45 @@ mod tests {
         let entries = multi.fetch().await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "alive");
+        let status = multi.fetch_status();
+        assert_eq!(status.sources_ok, vec!["ok".to_string()]);
+        assert_eq!(status.sources_failed.len(), 1);
+        assert_eq!(status.sources_failed[0].source, "rss");
+        assert!(!status.all_failed());
+    }
+
+    #[tokio::test]
+    async fn multi_source_all_failures_return_error() {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let failing_a = SourceAdapter::Rss(RssSource::new(
+            vec![crate::config::FeedConfig {
+                url: "http://127.0.0.1:1/a.xml".into(),
+                name: Some("broken-a".into()),
+                limit: None,
+            }],
+            client.clone(),
+        ));
+        let failing_b = SourceAdapter::Rss(RssSource::new(
+            vec![crate::config::FeedConfig {
+                url: "http://127.0.0.1:1/b.xml".into(),
+                name: Some("broken-b".into()),
+                limit: None,
+            }],
+            client,
+        ));
+        let multi = MultiSource::new(vec![failing_a, failing_b]);
+        let err = multi.fetch().await.unwrap_err();
+        assert!(
+            matches!(err, SourceError::AllFailed(_)),
+            "expected AllFailed, got {err}"
+        );
+        let status = multi.fetch_status();
+        assert!(status.sources_ok.is_empty());
+        assert_eq!(status.sources_failed.len(), 2);
+        assert!(status.all_failed());
     }
 
     #[tokio::test]
