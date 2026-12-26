@@ -225,6 +225,9 @@ fn names_overlap(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
+    if a.contains('/') && b.contains('/') {
+        return false;
+    }
     let a_tail = a.rsplit('/').next().unwrap_or(a);
     let b_tail = b.rsplit('/').next().unwrap_or(b);
     a_tail.eq_ignore_ascii_case(b_tail)

@@ -77,6 +77,8 @@ pub enum SourceAdapter {
     Static(StaticSource),
     /// Aggregates multiple sources into one.
     Multi(MultiSource),
+    #[cfg(test)]
+    Scripted(ScriptedSource),
 }
 
 impl Source for SourceAdapter {
@@ -93,6 +95,8 @@ impl Source for SourceAdapter {
                 Self::Reddit(s) => Box::pin(s.fetch()),
                 Self::Static(s) => Box::pin(s.fetch()),
                 Self::Multi(s) => Box::pin(s.fetch()),
+                #[cfg(test)]
+                Self::Scripted(s) => Box::pin(s.fetch()),
             };
         fut
     }
@@ -108,6 +112,8 @@ impl Source for SourceAdapter {
             Self::Reddit(s) => s.name(),
             Self::Static(s) => s.name(),
             Self::Multi(s) => s.name(),
+            #[cfg(test)]
+            Self::Scripted(s) => s.name(),
         }
     }
 }
@@ -151,6 +157,45 @@ impl Source for MultiSource {
     }
 }
 
+/// Test double that waits until `wait_for` sibling fetches have started.
+#[cfg(test)]
+pub struct ScriptedSource {
+    label: &'static str,
+    result: Result<Vec<FeedEntry>, SourceError>,
+    started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    wait_for: usize,
+}
+
+#[cfg(test)]
+impl Source for ScriptedSource {
+    fn fetch(&self) -> impl Future<Output = Result<Vec<FeedEntry>, SourceError>> + Send {
+        let started = std::sync::Arc::clone(&self.started);
+        let wait_for = self.wait_for;
+        let result = match &self.result {
+            Ok(entries) => Ok(entries.clone()),
+            Err(e) => Err(SourceError::ParseFailed(e.to_string())),
+        };
+        async move {
+            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut spins = 0u32;
+            while started.load(std::sync::atomic::Ordering::SeqCst) < wait_for {
+                tokio::task::yield_now().await;
+                spins += 1;
+                if spins > 10_000 {
+                    return Err(SourceError::ParseFailed(
+                        "sources did not run concurrently".into(),
+                    ));
+                }
+            }
+            result
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        self.label
+    }
+}
+
 /// Build RSS feed configs for GitHub release Atom URLs.
 #[must_use]
 pub fn github_release_feeds(repos: &[String], limit: usize) -> Vec<crate::config::FeedConfig> {
@@ -172,45 +217,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use url::Url;
 
-    struct ScriptedSource {
-        label: &'static str,
-        result: Result<Vec<FeedEntry>, SourceError>,
-        started: Arc<AtomicUsize>,
-        wait_for: usize,
-    }
-
-    impl Source for ScriptedSource {
-        fn fetch(&self) -> impl Future<Output = Result<Vec<FeedEntry>, SourceError>> + Send {
-            let started = Arc::clone(&self.started);
-            let wait_for = self.wait_for;
-            let result = match &self.result {
-                Ok(entries) => Ok(entries.clone()),
-                Err(e) => Err(SourceError::ParseFailed(e.to_string())),
-            };
-            async move {
-                started.fetch_add(1, Ordering::SeqCst);
-                // If fetches were sequential, the first source would spin until the
-                // second started — which would never happen. Concurrent fetch lets
-                // both increment `started` and proceed.
-                let mut spins = 0u32;
-                while started.load(Ordering::SeqCst) < wait_for {
-                    tokio::task::yield_now().await;
-                    spins += 1;
-                    if spins > 10_000 {
-                        return Err(SourceError::ParseFailed(
-                            "sources did not run concurrently".into(),
-                        ));
-                    }
-                }
-                result
-            }
-        }
-
-        fn name(&self) -> &'static str {
-            self.label
-        }
-    }
-
     fn entry(name: &str) -> FeedEntry {
         FeedEntry {
             title: name.into(),
@@ -218,22 +224,6 @@ mod tests {
             description: None,
             published: None,
             source_name: "test".into(),
-        }
-    }
-
-    // MultiSource holds SourceAdapter, so wrap scripted sources by converting
-    // through a thin adapter isn't possible without extending the enum.
-    // Instead we test concurrency with two Static/failing adapters plus a
-    // dedicated concurrent helper using the Source trait directly.
-
-    struct FailingAdapterSource;
-
-    impl Source for FailingAdapterSource {
-        fn fetch(&self) -> impl Future<Output = Result<Vec<FeedEntry>, SourceError>> + Send {
-            async { Err(SourceError::ParseFailed("boom".into())) }
-        }
-        fn name(&self) -> &'static str {
-            "failing"
         }
     }
 
@@ -262,42 +252,22 @@ mod tests {
     #[tokio::test]
     async fn multi_source_fetches_concurrently() {
         let started = Arc::new(AtomicUsize::new(0));
-        let a = ScriptedSource {
+        let a = SourceAdapter::Scripted(ScriptedSource {
             label: "a",
             result: Ok(vec![entry("a")]),
             started: Arc::clone(&started),
             wait_for: 2,
-        };
-        let b = ScriptedSource {
+        });
+        let b = SourceAdapter::Scripted(ScriptedSource {
             label: "b",
             result: Ok(vec![entry("b")]),
             started: Arc::clone(&started),
             wait_for: 2,
-        };
-
-        // Drive the same join_all isolation path MultiSource uses.
-        let fetches = [&a as &dyn SourceDyn, &b as &dyn SourceDyn]
-            .map(|source| async move { source.fetch_dyn().await.unwrap_or_default() });
-        let batches = futures_util::future::join_all(fetches).await;
-        let entries: Vec<_> = batches.into_iter().flatten().collect();
+        });
+        let multi = MultiSource::new(vec![a, b]);
+        let entries = multi.fetch().await.unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(started.load(Ordering::SeqCst), 2);
-    }
-
-    /// Object-safe helper so the concurrency test can join heterogeneous sources.
-    trait SourceDyn: Sync {
-        fn fetch_dyn(
-            &self,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<FeedEntry>, SourceError>> + Send + '_>>;
-    }
-
-    impl<T: Source> SourceDyn for T {
-        fn fetch_dyn(
-            &self,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<FeedEntry>, SourceError>> + Send + '_>>
-        {
-            Box::pin(self.fetch())
-        }
     }
 
     #[test]
@@ -309,12 +279,5 @@ mod tests {
             "https://github.com/rust-lang/rust/releases.atom"
         );
         assert_eq!(feeds[0].limit, Some(5));
-    }
-
-    #[allow(dead_code)]
-    fn _keep_failing_source_type() {
-        let _ = FailingAdapterSource;
-        let _ = AtomicUsize::new(0);
-        let _ = Ordering::SeqCst;
     }
 }

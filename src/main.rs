@@ -22,8 +22,9 @@ use repo_radar::adapters::reporter::{
 use repo_radar::adapters::web::{self, AppState};
 use repo_radar::cli::{Cli, Command, ConfigAction};
 use repo_radar::collect::{
-    BotFlags, apply_bot_ranking, build_source, ingest_source, merged_own_repos,
-    persist_results_to_kb, render_stdout, resolve_kb_path,
+    BotFlags, apply_bot_ranking, build_source, drop_ignored_cached, filter_ignored_results,
+    ingest_source, mark_results_seen, merged_own_repos, persist_results_to_kb, render_stdout,
+    resolve_kb_path,
 };
 use repo_radar::config::{config_path, load_config, write_default_config};
 use repo_radar::domain::compare::CompareService;
@@ -59,9 +60,8 @@ fn init_tracing(verbose: u8, stderr: bool) {
 
 fn command_wants_stderr_logs(command: &Command) -> bool {
     match command {
-        Command::Scan { stdout, format, .. } | Command::Ingest { stdout, format, .. } => {
-            *stdout || format.is_some()
-        }
+        Command::Ingest { .. } => true,
+        Command::Scan { stdout, format, .. } => *stdout || format.is_some(),
         _ => false,
     }
 }
@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
                     only_new,
                     top,
                     min_score,
-                    format: format.clone(),
+                    format: format.map(|f| f.as_str().to_string()),
                     stdout,
                 },
             )
@@ -119,7 +119,7 @@ async fn main() -> Result<()> {
                     only_new,
                     top,
                     min_score,
-                    format: format.clone(),
+                    format: format.map(|f| f.as_str().to_string()),
                     stdout,
                 },
             )
@@ -239,11 +239,16 @@ async fn handle_scan(
         );
         if flags.wants_stdout() {
             eprintln!("{welcome}");
-        } else {
-            println!("{welcome}");
+            return Err(miette::miette!(
+                "no config file found at {}",
+                resolved_path.display()
+            ));
         }
+        println!("{welcome}");
         return Ok(());
     }
+
+    flags.validate().map_err(|e| miette::miette!("{e}"))?;
 
     let config = load_config(config_path_override).into_diagnostic()?;
     info!("config loaded");
@@ -271,8 +276,16 @@ async fn handle_scan(
     // Build sources from config.sources + backward-compat config.feeds
     let source = build_source(&config, &http_client);
 
-    // Filter: GitHub metadata if token available, otherwise Noop
-    let filter = if config.general.github_token.is_some() || !config.feeds.is_empty() {
+    // Filter: GitHub metadata when a token/feeds/sources exist; passthrough keeps HF items.
+    let has_hf = config
+        .sources
+        .iter()
+        .any(|s| matches!(s, repo_radar::config::SourceConfig::HuggingFace { .. }));
+    let filter = if config.general.github_token.is_some()
+        || !config.feeds.is_empty()
+        || has_hf
+        || !config.sources.is_empty()
+    {
         let cache_dir = config
             .cache
             .cache_dir
@@ -322,18 +335,8 @@ async fn handle_scan(
     } else {
         CrossRefAdapter::Noop(NoopCrossRef)
     };
-    let reporter = if flags.wants_stdout() {
-        ReporterAdapter::Noop(repo_radar::adapters::reporter::NoopReporter)
-    } else {
-        match config.reporter.format.as_str() {
-            "json" => ReporterAdapter::Json(JsonReporter::new(config.reporter.output_dir.clone())),
-            "console" => ReporterAdapter::Console(ConsoleReporter::new()),
-            // "markdown" and any unrecognized format default to Markdown
-            _ => {
-                ReporterAdapter::Markdown(MarkdownReporter::new(config.reporter.output_dir.clone()))
-            }
-        }
-    };
+    // Reports are written after ignore/ranking so ignored URLs never land in files.
+    let reporter = ReporterAdapter::Noop(repo_radar::adapters::reporter::NoopReporter);
 
     // Categorizer: always use keyword-based categorizer
     let categorizer = CategorizerAdapter::Keyword(KeywordCategorizer::new());
@@ -358,7 +361,8 @@ async fn handle_scan(
         None,
     )
     .with_analyzer_config(config.analyzer.clone())
-    .with_own_repos(own_repos);
+    .with_own_repos(own_repos)
+    .with_persist_seen(!flags.ranking_requested());
 
     let (report, results) = if accumulate {
         use repo_radar::kb_pipeline::build_kb_pipeline;
@@ -374,10 +378,15 @@ async fn handle_scan(
         let (pipeline_report, crossref_results, kb_report) =
             pipeline.run_with_kb(&kb_pipeline).await.into_diagnostic()?;
 
-        println!(
+        let kb_msg = format!(
             "\n{}\n{kb_report}",
             "KB accumulation complete:".green().bold()
         );
+        if flags.wants_stdout() {
+            eprintln!("{kb_msg}");
+        } else {
+            println!("{kb_msg}");
+        }
 
         (pipeline_report, crossref_results)
     } else {
@@ -385,51 +394,77 @@ async fn handle_scan(
     };
 
     let kb_path = resolve_kb_path(&config, kb_path_override.as_deref());
-    let kb = SqliteKb::open(&kb_path).ok();
-    persist_if_possible(kb.as_ref(), &results);
+    let kb = match SqliteKb::open(&kb_path) {
+        Ok(kb) => Some(kb),
+        Err(e) => {
+            eprintln!("Warning: failed to open knowledge base: {e}");
+            if flags.only_new {
+                return Err(miette::miette!(
+                    "cannot apply --only-new without a readable knowledge base: {e}"
+                ));
+            }
+            None
+        }
+    };
+    if let Some(ref kb) = kb {
+        persist_results_to_kb(kb, &results);
+    }
 
-    let ranked = if flags.wants_stdout()
-        || flags.only_new
-        || flags.top.is_some()
-        || flags.min_score.is_some()
-    {
-        apply_bot_ranking(results.clone(), &flags, &seen_before, kb.as_ref())
+    let cached = filter_ignored_results(results, kb.as_ref(), flags.only_new)
+        .map_err(|e| miette::miette!("{e}"))?;
+
+    let output = if flags.wants_stdout() || flags.ranking_requested() {
+        apply_bot_ranking(cached.clone(), &flags, &seen_before, kb.as_ref())
+            .map_err(|e| miette::miette!("{e}"))?
     } else {
-        results.clone()
+        cached.clone()
     };
 
-    // Persist scan results for later use by `report` and `ideas` commands
+    if flags.ranking_requested() {
+        let seen_path = config.general.data_dir.join("seen.json");
+        let mut seen = SeenStore::load(&seen_path).into_diagnostic()?;
+        mark_results_seen(&mut seen, &output);
+        seen.save().into_diagnostic()?;
+    }
+
+    // Cache the full ignore-filtered set so report/ideas/serve are not cut by --top.
     let store = repo_radar::infra::scan_store::ScanResultStore::new(
         config.general.data_dir.join("results"),
     );
-    if let Err(e) = store.save(&ranked) {
+    if let Err(e) = store.save(&cached) {
         eprintln!(
             "{} Failed to cache scan results: {e}",
             "Warning:".yellow().bold()
         );
     } else {
-        info!(count = ranked.len(), "scan results cached");
+        info!(count = cached.len(), "scan results cached");
     }
 
     if flags.wants_stdout() {
         let format = flags.output_format(&config.reporter.format);
-        let rendered = render_stdout(&ranked, format).map_err(|e| miette::miette!("{e}"))?;
+        let rendered = render_stdout(&output, format).map_err(|e| miette::miette!("{e}"))?;
         println!("{rendered}");
         eprintln!("Scan complete: {report}");
     } else {
+        write_scan_report(&config, &output).await?;
         println!("\n{}\n{report}", "Scan complete:".green().bold());
     }
 
     Ok(())
 }
 
-fn persist_if_possible(
-    kb: Option<&SqliteKb>,
+async fn write_scan_report(
+    config: &repo_radar::config::AppConfig,
     results: &[repo_radar::domain::model::CrossRefResult],
-) {
-    if let Some(kb) = kb {
-        persist_results_to_kb(kb, results);
-    }
+) -> Result<()> {
+    use repo_radar::domain::reporter::Reporter;
+    let reporter = match config.reporter.format.as_str() {
+        "json" => ReporterAdapter::Json(JsonReporter::new(config.reporter.output_dir.clone())),
+        "console" => ReporterAdapter::Console(ConsoleReporter::new()),
+        _ => ReporterAdapter::Markdown(MarkdownReporter::new(config.reporter.output_dir.clone())),
+    };
+    reporter.report(results).await.into_diagnostic()?;
+    Ok(())
 }
 
 async fn handle_ideas(
@@ -483,6 +518,7 @@ async fn handle_ideas(
         }
     };
 
+    let crossref_results = drop_ignored_cached(crossref_results, &config);
     info!(count = crossref_results.len(), "crossref results loaded");
 
     let extractor = KeywordIdeaExtractor::new(min_relevance);
@@ -579,7 +615,7 @@ async fn handle_report(
 
     // Load the most recent scan
     let latest = &scans[0];
-    let results = store.load(&latest.id).into_diagnostic()?;
+    let results = drop_ignored_cached(store.load(&latest.id).into_diagnostic()?, &config);
     info!(id = %latest.id, count = results.len(), "loaded cached scan results");
 
     let output_dir = output
@@ -624,7 +660,7 @@ async fn handle_serve(
                 count = results.len(),
                 "loaded cached scan results for dashboard"
             );
-            Some(results)
+            Some(drop_ignored_cached(results, &config))
         }
         Ok(None) => {
             info!("no cached scan results found");
@@ -1012,17 +1048,31 @@ async fn handle_ingest(
     kb_path_override: Option<std::path::PathBuf>,
     flags: BotFlags,
 ) -> Result<()> {
+    flags.validate().map_err(|e| miette::miette!("{e}"))?;
     let config = load_config(config_path_override).into_diagnostic()?;
     info!(source = source_label, "ingest started");
 
+    const MAX_INGEST_BYTES: usize = 10 * 1024 * 1024;
     let raw = if input == "-" {
         use std::io::Read;
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         std::io::stdin()
-            .read_to_string(&mut buf)
+            .take((MAX_INGEST_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
             .into_diagnostic()?;
-        buf
+        if buf.len() > MAX_INGEST_BYTES {
+            return Err(miette::miette!(
+                "ingest input exceeds {MAX_INGEST_BYTES} bytes"
+            ));
+        }
+        String::from_utf8(buf).map_err(|e| miette::miette!("ingest input is not UTF-8: {e}"))?
     } else {
+        let meta = tokio::fs::metadata(input).await.into_diagnostic()?;
+        if meta.len() > MAX_INGEST_BYTES as u64 {
+            return Err(miette::miette!(
+                "ingest input exceeds {MAX_INGEST_BYTES} bytes"
+            ));
+        }
         tokio::fs::read_to_string(input).await.into_diagnostic()?
     };
 
@@ -1099,7 +1149,8 @@ async fn handle_ingest(
         None,
     )
     .with_analyzer_config(ingest_analyzer)
-    .with_own_repos(own_repos);
+    .with_own_repos(own_repos)
+    .with_persist_seen(!flags.ranking_requested());
 
     let (report, results) = pipeline.run().await.into_diagnostic()?;
 
@@ -1107,7 +1158,17 @@ async fn handle_ingest(
     let kb = SqliteKb::open(&kb_path).into_diagnostic()?;
     persist_results_to_kb(&kb, &results);
 
-    let ranked = apply_bot_ranking(results, &flags, &seen_before, Some(&kb));
+    let cached = filter_ignored_results(results, Some(&kb), flags.only_new)
+        .map_err(|e| miette::miette!("{e}"))?;
+    let ranked = apply_bot_ranking(cached, &flags, &seen_before, Some(&kb))
+        .map_err(|e| miette::miette!("{e}"))?;
+
+    if flags.ranking_requested() {
+        let seen_path = config.general.data_dir.join("seen.json");
+        let mut seen = SeenStore::load(&seen_path).into_diagnostic()?;
+        mark_results_seen(&mut seen, &ranked);
+        seen.save().into_diagnostic()?;
+    }
 
     if flags.wants_stdout() || flags.format.is_none() {
         let format = flags.output_format("json");
@@ -1132,6 +1193,9 @@ fn handle_feedback(
             "feedback requires exactly one of --useful or --ignore"
         ));
     }
+    if repo_radar::infra::url_norm::normalize_repo_url(url).is_none() {
+        return Err(miette::miette!("feedback URL is not a valid URL: {url}"));
+    }
 
     let config = load_config(config_path_override).into_diagnostic()?;
     let kb_path = resolve_kb_path(&config, kb_path_override.as_deref());
@@ -1143,9 +1207,7 @@ fn handle_feedback(
         FeedbackVerdict::Ignore
     };
 
-    let (topics, source_name) = kb
-        .lookup_candidate_signals(url)
-        .unwrap_or_else(|_| (Vec::new(), None));
+    let (topics, source_name) = kb.lookup_candidate_signals(url).into_diagnostic()?;
 
     let record = kb
         .record_feedback(url, verdict, note, &topics, source_name.as_deref())

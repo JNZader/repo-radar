@@ -26,9 +26,26 @@ fn names_match(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
+    let a_owned = a.contains('/');
+    let b_owned = b.contains('/');
+    // Compare the bare last segment only when at least one side has no owner prefix.
+    if a_owned && b_owned {
+        return false;
+    }
     let a_tail = a.rsplit('/').next().unwrap_or(a);
     let b_tail = b.rsplit('/').next().unwrap_or(b);
     a_tail.eq_ignore_ascii_case(b_tail)
+}
+
+fn projects_match(existing: &OwnRepoSummary, incoming: &OwnRepoSummary) -> bool {
+    if let (Some(left), Some(right)) = (
+        existing.url.as_deref().and_then(normalize_repo_url),
+        incoming.url.as_deref().and_then(normalize_repo_url),
+    ) && left == right
+    {
+        return true;
+    }
+    names_match(&existing.name, &incoming.name)
 }
 
 /// Merge GitHub-discovered own repos with manual `[[own_projects]]` entries.
@@ -48,7 +65,7 @@ pub fn merge_own_projects(
 
         if let Some(existing) = merged
             .iter_mut()
-            .find(|item| dedup_key(item) == incoming_key || names_match(&item.name, &incoming.name))
+            .find(|item| dedup_key(item) == incoming_key || projects_match(item, &incoming))
         {
             if incoming.description.is_some() {
                 existing.description = incoming.description.clone();
@@ -135,5 +152,22 @@ mod tests {
         let merged = merge_own_projects(vec![gh], &manual);
         assert_eq!(merged.len(), 1);
         assert!((merged[0].weight - 1.2).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn same_bare_name_under_different_owners_does_not_collide() {
+        let mut other = discovered("platform", &["cli"]);
+        other.name = "other/platform".into();
+        other.url = Some("https://github.com/other/platform".into());
+        let manual = vec![OwnProjectConfig {
+            name: "me/platform".into(),
+            description: Some("mine".into()),
+            topics: vec![],
+            languages: vec![],
+            url: Some("https://github.com/me/platform".into()),
+            weight: Some(1.1),
+        }];
+        let merged = merge_own_projects(vec![other], &manual);
+        assert_eq!(merged.len(), 2);
     }
 }

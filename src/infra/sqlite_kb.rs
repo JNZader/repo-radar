@@ -196,11 +196,24 @@ impl SqliteKb {
         source_name: Option<&str>,
     ) -> Result<FeedbackRecord, KbError> {
         let normalized = normalize_repo_url(url).unwrap_or_else(|| url.trim().to_string());
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| KbError::Sqlite(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
         let topics_json = serde_json::to_string(topics).unwrap_or_else(|_| "[]".into());
 
-        conn.execute(
+        let previous: Option<String> = match tx.query_row(
+            "SELECT verdict FROM feedback WHERE url = ?1",
+            [&normalized],
+            |row| row.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(KbError::Sqlite(e.to_string())),
+        };
+
+        tx.execute(
             "INSERT INTO feedback (url, verdict, note, topics, source_name, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(url) DO UPDATE SET
@@ -220,12 +233,25 @@ impl SqliteKb {
         )
         .map_err(|e| KbError::Sqlite(e.to_string()))?;
 
-        for topic in topics {
-            bump_weight(&conn, "topic", topic, verdict)?;
+        let previous_verdict = previous.as_deref().and_then(FeedbackVerdict::parse);
+        if previous_verdict != Some(verdict) {
+            if let Some(prev) = previous_verdict {
+                for topic in topics {
+                    reverse_weight(&tx, "topic", topic, prev)?;
+                }
+                if let Some(source) = source_name.filter(|s| !s.is_empty()) {
+                    reverse_weight(&tx, "source", source, prev)?;
+                }
+            }
+            for topic in topics {
+                bump_weight(&tx, "topic", topic, verdict)?;
+            }
+            if let Some(source) = source_name.filter(|s| !s.is_empty()) {
+                bump_weight(&tx, "source", source, verdict)?;
+            }
         }
-        if let Some(source) = source_name.filter(|s| !s.is_empty()) {
-            bump_weight(&conn, "source", source, verdict)?;
-        }
+
+        tx.commit().map_err(|e| KbError::Sqlite(e.to_string()))?;
 
         Ok(FeedbackRecord {
             url: normalized,
@@ -281,49 +307,105 @@ impl SqliteKb {
         url: &str,
     ) -> Result<(Vec<String>, Option<String>), KbError> {
         let normalized = normalize_repo_url(url).unwrap_or_else(|| url.trim().to_string());
-        if let Some((owner, repo)) =
-            crate::infra::url_norm::github_owner_repo(&url::Url::parse(&normalized).unwrap_or_else(
-                |_| url::Url::parse("https://example.invalid/").expect("static URL"),
-            ))
-        {
-            let id = format!("{owner}/{repo}");
-            if let Some(analysis) = self.get(&id)? {
-                return Ok((analysis.topics, None));
-            }
+        let id = url::Url::parse(&normalized)
+            .ok()
+            .and_then(|parsed| crate::infra::url_norm::kb_identity_key(&parsed))
+            .unwrap_or_else(|| normalized.clone());
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let row: Option<(String, Option<String>)> = match conn.query_row(
+            "SELECT topics, source_name FROM repos WHERE url = ?1 OR id = ?2 OR id = ?1",
+            rusqlite::params![normalized, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(KbError::Sqlite(e.to_string())),
+        };
+        drop(conn);
+
+        if let Some((topics_json, source_name)) = row {
+            let topics = serde_json::from_str(&topics_json).unwrap_or_default();
+            return Ok((topics, source_name));
         }
-        let _ = normalized;
         Ok((Vec::new(), None))
     }
 
     /// Persist scan/ingest candidates as metadata-only KB rows (no LLM).
+    ///
+    /// Existing analysis columns, `status`, and `is_own` are preserved on conflict.
     pub fn persist_candidate(&self, candidate: &RepoCandidate) -> Result<(), KbError> {
-        let analysis = KbAnalysis {
-            owner: candidate.owner.clone(),
-            repo_name: candidate.repo_name.clone(),
-            url: candidate.entry.repo_url.to_string(),
-            stars: candidate.stars,
-            language: candidate.language.clone(),
-            topics: candidate.topics.clone(),
-            pushed_at: candidate.pushed_at,
-            first_seen_at: Utc::now(),
-            last_seen_at: Utc::now(),
-            analyzed_at: None,
-            status: KbAnalysisStatus::Complete,
-            what: candidate
-                .entry
-                .description
-                .clone()
-                .unwrap_or_else(|| candidate.entry.title.clone()),
-            problem: String::new(),
-            architecture: String::new(),
-            techniques: Vec::new(),
-            steal: Vec::new(),
-            uniqueness: String::new(),
-            raw_llm_response: None,
-            is_own: false,
-        };
-        self.upsert(&analysis)
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let now = Utc::now().to_rfc3339();
+        let id = format!("{}/{}", candidate.owner, candidate.repo_name);
+        let topics_json = serde_json::to_string(&candidate.topics).unwrap_or_else(|_| "[]".into());
+        let what = candidate
+            .entry
+            .description
+            .clone()
+            .unwrap_or_else(|| candidate.entry.title.clone());
+
+        conn.execute(
+            "INSERT INTO repos (
+                id, owner, repo_name, url, stars, language, topics,
+                pushed_at, first_seen_at, last_seen_at, analyzed_at,
+                status, what, problem, architecture, techniques, steal,
+                uniqueness, raw_llm_response, is_own, source_name
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, NULL,
+                'pending', ?11, '', '', '[]', '[]',
+                '', NULL, 0, ?12
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                owner = excluded.owner,
+                repo_name = excluded.repo_name,
+                url = excluded.url,
+                stars = excluded.stars,
+                language = excluded.language,
+                topics = excluded.topics,
+                pushed_at = excluded.pushed_at,
+                last_seen_at = excluded.last_seen_at,
+                source_name = excluded.source_name",
+            rusqlite::params![
+                id,
+                candidate.owner,
+                candidate.repo_name,
+                crate::infra::url_norm::normalize_parsed_url(&candidate.entry.repo_url),
+                candidate.stars as i64,
+                candidate.language,
+                topics_json,
+                candidate.pushed_at.as_ref().map(|dt| dt.to_rfc3339()),
+                now,
+                now,
+                what,
+                candidate.entry.source_name,
+            ],
+        )
+        .map_err(|e| KbError::Sqlite(e.to_string()))?;
+        Ok(())
     }
+}
+
+fn current_weight(conn: &Connection, kind: &str, key: &str) -> Result<f64, KbError> {
+    match conn.query_row(
+        "SELECT weight FROM score_weights WHERE kind = ?1 AND key = ?2",
+        rusqlite::params![kind, key.to_ascii_lowercase()],
+        |row| row.get(0),
+    ) {
+        Ok(weight) => Ok(weight),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(WEIGHT_NEUTRAL),
+        Err(e) => Err(KbError::Sqlite(e.to_string())),
+    }
+}
+
+fn write_weight(conn: &Connection, kind: &str, key: &str, weight: f64) -> Result<(), KbError> {
+    conn.execute(
+        "INSERT INTO score_weights (kind, key, weight) VALUES (?1, ?2, ?3)
+         ON CONFLICT(kind, key) DO UPDATE SET weight = excluded.weight",
+        rusqlite::params![kind, key.to_ascii_lowercase(), weight],
+    )
+    .map_err(|e| KbError::Sqlite(e.to_string()))?;
+    Ok(())
 }
 
 fn bump_weight(
@@ -332,21 +414,22 @@ fn bump_weight(
     key: &str,
     verdict: FeedbackVerdict,
 ) -> Result<(), KbError> {
-    let current: f64 = conn
-        .query_row(
-            "SELECT weight FROM score_weights WHERE kind = ?1 AND key = ?2",
-            rusqlite::params![kind, key.to_ascii_lowercase()],
-            |row| row.get(0),
-        )
-        .unwrap_or(WEIGHT_NEUTRAL);
-    let next = adjust_weight(current, verdict);
-    conn.execute(
-        "INSERT INTO score_weights (kind, key, weight) VALUES (?1, ?2, ?3)
-         ON CONFLICT(kind, key) DO UPDATE SET weight = excluded.weight",
-        rusqlite::params![kind, key.to_ascii_lowercase(), next],
-    )
-    .map_err(|e| KbError::Sqlite(e.to_string()))?;
-    Ok(())
+    let current = current_weight(conn, kind, key)?;
+    write_weight(conn, kind, key, adjust_weight(current, verdict))
+}
+
+fn reverse_weight(
+    conn: &Connection,
+    kind: &str,
+    key: &str,
+    previous: FeedbackVerdict,
+) -> Result<(), KbError> {
+    let current = current_weight(conn, kind, key)?;
+    let opposite = match previous {
+        FeedbackVerdict::Useful => FeedbackVerdict::Ignore,
+        FeedbackVerdict::Ignore => FeedbackVerdict::Useful,
+    };
+    write_weight(conn, kind, key, adjust_weight(current, opposite))
 }
 
 fn load_weight_kind(conn: &Connection, kind: &str) -> Result<Vec<(String, f64)>, KbError> {
@@ -432,6 +515,19 @@ fn run_migrations(conn: &Connection) -> Result<(), KbError> {
         > 0;
     if !has_is_own {
         conn.execute_batch("ALTER TABLE repos ADD COLUMN is_own INTEGER NOT NULL DEFAULT 0")
+            .map_err(|e| KbError::Sqlite(e.to_string()))?;
+    }
+
+    let has_source_name: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('repos') WHERE name='source_name'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    if !has_source_name {
+        conn.execute_batch("ALTER TABLE repos ADD COLUMN source_name TEXT")
             .map_err(|e| KbError::Sqlite(e.to_string()))?;
     }
 
@@ -932,5 +1028,103 @@ mod tests {
         assert!(topic_w <= crate::domain::feedback::WEIGHT_MAX);
         assert!(topic_w >= crate::domain::feedback::WEIGHT_MIN);
         assert!(!kb.is_ignored("https://github.com/owner/good").unwrap());
+    }
+
+    #[test]
+    fn persist_candidate_preserves_existing_analysis_and_is_own() {
+        let kb = in_memory_kb();
+        let mut analysis = sample_analysis("owner", "kept");
+        analysis.is_own = true;
+        analysis.what = "LLM summary".into();
+        analysis.problem = "keep me".into();
+        kb.upsert(&analysis).unwrap();
+
+        let candidate = RepoCandidate {
+            entry: crate::domain::model::FeedEntry {
+                title: "kept".into(),
+                repo_url: url::Url::parse("https://github.com/owner/kept").unwrap(),
+                description: Some("fresh metadata".into()),
+                published: None,
+                source_name: "hackernews".into(),
+            },
+            stars: 99,
+            language: Some("Rust".into()),
+            topics: vec!["cli".into()],
+            fork: false,
+            archived: false,
+            owner: "owner".into(),
+            repo_name: "kept".into(),
+            category: Default::default(),
+            semantic_score: 0.0,
+            pushed_at: analysis.pushed_at,
+        };
+        kb.persist_candidate(&candidate).unwrap();
+
+        let fetched = kb.get("owner/kept").unwrap().unwrap();
+        assert_eq!(fetched.what, "LLM summary");
+        assert_eq!(fetched.problem, "keep me");
+        assert!(fetched.is_own);
+        assert_eq!(fetched.stars, 99);
+
+        let (topics, source) = kb
+            .lookup_candidate_signals("https://github.com/owner/kept")
+            .unwrap();
+        assert_eq!(topics, vec!["cli"]);
+        assert_eq!(source.as_deref(), Some("hackernews"));
+    }
+
+    #[test]
+    fn repeating_same_feedback_does_not_drift_weights() {
+        let kb = in_memory_kb();
+        kb.record_feedback(
+            "https://github.com/owner/good",
+            FeedbackVerdict::Useful,
+            None,
+            &["cli".into()],
+            Some("rss"),
+        )
+        .unwrap();
+        let first = kb.load_weights().unwrap();
+        kb.record_feedback(
+            "https://github.com/owner/good",
+            FeedbackVerdict::Useful,
+            Some("again"),
+            &["cli".into()],
+            Some("rss"),
+        )
+        .unwrap();
+        let second = kb.load_weights().unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn changing_feedback_verdict_reverses_prior_delta() {
+        let kb = in_memory_kb();
+        kb.record_feedback(
+            "https://github.com/owner/item",
+            FeedbackVerdict::Useful,
+            None,
+            &["cli".into()],
+            Some("rss"),
+        )
+        .unwrap();
+        kb.record_feedback(
+            "https://github.com/owner/item",
+            FeedbackVerdict::Ignore,
+            None,
+            &["cli".into()],
+            Some("rss"),
+        )
+        .unwrap();
+        let weights = kb.load_weights().unwrap();
+        let topic_w = weights
+            .topics
+            .iter()
+            .find(|(k, _)| k == "cli")
+            .map(|(_, w)| *w)
+            .unwrap();
+        // useful +0.05 then reverse to 1.0 then ignore -0.05 => 0.95
+        assert!((topic_w - 0.95).abs() < 1e-9, "got {topic_w}");
+        assert!(kb.is_ignored("https://github.com/owner/item").unwrap());
     }
 }

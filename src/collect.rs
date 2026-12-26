@@ -13,7 +13,7 @@ use crate::domain::own_projects::merge_own_projects;
 use crate::domain::ranking::{BotOutput, RankOptions, bot_output, rank_results};
 use crate::infra::seen::SeenStore;
 use crate::infra::sqlite_kb::SqliteKb;
-use crate::infra::url_norm::normalize_parsed_url;
+use crate::infra::url_norm::{normalize_parsed_url, normalize_repo_url};
 
 /// CLI flags shared by `scan` and `ingest`.
 #[derive(Debug, Clone, Default)]
@@ -41,8 +41,23 @@ impl BotFlags {
     }
 
     #[must_use]
+    pub fn ranking_requested(&self) -> bool {
+        self.only_new || self.top.is_some() || self.min_score.is_some()
+    }
+
+    #[must_use]
     pub fn output_format<'a>(&'a self, config_default: &'a str) -> &'a str {
         self.format.as_deref().unwrap_or(config_default)
+    }
+
+    /// Reject non-finite `--min-score` values.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(min) = self.min_score
+            && !min.is_finite()
+        {
+            return Err("--min-score must be a finite number".into());
+        }
+        Ok(())
     }
 }
 
@@ -147,23 +162,64 @@ pub fn apply_bot_ranking(
     flags: &BotFlags,
     seen_before: &HashSet<String>,
     kb: Option<&SqliteKb>,
-) -> Vec<CrossRefResult> {
-    let ignored: HashSet<String> = kb
-        .and_then(|store| store.ignored_urls().ok())
-        .unwrap_or_default()
-        .into_iter()
+) -> Result<Vec<CrossRefResult>, String> {
+    let ignored = load_ignored_set(kb, flags.only_new)?;
+    let weights = match kb {
+        Some(store) => store.load_weights().map_err(|e| e.to_string())?,
+        None => Default::default(),
+    };
+    let seen_norm: HashSet<String> = seen_before
+        .iter()
+        .map(|u| normalize_repo_url(u).unwrap_or_else(|| u.clone()))
         .collect();
-    let weights = kb
-        .and_then(|store| store.load_weights().ok())
-        .unwrap_or_default();
 
-    rank_results(
+    Ok(rank_results(
         results,
         &flags.rank_options(),
         &weights,
-        |url| seen_before.contains(url),
-        |url| ignored.contains(url),
-    )
+        |url| {
+            let normalized = normalize_repo_url(url).unwrap_or_else(|| url.to_string());
+            seen_norm.contains(&normalized) || seen_before.contains(url)
+        },
+        |url| {
+            let normalized = normalize_repo_url(url).unwrap_or_else(|| url.to_string());
+            ignored.contains(&normalized) || ignored.contains(url)
+        },
+    ))
+}
+
+/// Drop ignored URLs without applying `--top` / `--min-score`.
+pub fn filter_ignored_results(
+    results: Vec<CrossRefResult>,
+    kb: Option<&SqliteKb>,
+    require_kb: bool,
+) -> Result<Vec<CrossRefResult>, String> {
+    let ignored = load_ignored_set(kb, require_kb)?;
+    Ok(results
+        .into_iter()
+        .filter(|result| {
+            let raw = result.analysis.candidate.entry.repo_url.as_str();
+            let normalized = normalize_parsed_url(&result.analysis.candidate.entry.repo_url);
+            !ignored.contains(raw) && !ignored.contains(&normalized)
+        })
+        .collect())
+}
+
+fn load_ignored_set(kb: Option<&SqliteKb>, required: bool) -> Result<HashSet<String>, String> {
+    let Some(store) = kb else {
+        if required {
+            return Err("knowledge base is required to apply ignore/only-new filters".into());
+        }
+        return Ok(HashSet::new());
+    };
+    let urls = store
+        .ignored_urls()
+        .map_err(|e| format!("failed to read ignore list: {e}"))?;
+    let _ = required;
+    Ok(urls
+        .into_iter()
+        .map(|u| normalize_repo_url(&u).unwrap_or(u))
+        .collect())
 }
 
 /// Snapshot currently seen URLs for `--only-new` ranking.
@@ -239,6 +295,24 @@ pub fn mark_results_seen(seen: &mut SeenStore, results: &[CrossRefResult]) {
     }
 }
 
+/// Open the KB if possible and drop ignored URLs from cached consumer results.
+#[must_use]
+pub fn drop_ignored_cached(
+    results: Vec<CrossRefResult>,
+    config: &AppConfig,
+) -> Vec<CrossRefResult> {
+    match SqliteKb::open(&config.kb.db_path) {
+        Ok(kb) => filter_ignored_results(results, Some(&kb), false).unwrap_or_else(|e| {
+            eprintln!("Warning: {e}");
+            Vec::new()
+        }),
+        Err(e) => {
+            eprintln!("Warning: failed to open knowledge base: {e}");
+            results
+        }
+    }
+}
+
 /// Resolve the KB path from CLI override or config.
 #[must_use]
 pub fn resolve_kb_path(config: &AppConfig, override_path: Option<&Path>) -> std::path::PathBuf {
@@ -308,8 +382,20 @@ mod tests {
             &flags,
             &HashSet::new(),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].analysis.candidate.repo_name, "high");
+    }
+
+    #[test]
+    fn only_new_without_kb_is_an_error() {
+        let flags = BotFlags {
+            only_new: true,
+            ..BotFlags::default()
+        };
+        let err =
+            apply_bot_ranking(vec![sample("a", 0.5)], &flags, &HashSet::new(), None).unwrap_err();
+        assert!(err.contains("knowledge base"));
     }
 }

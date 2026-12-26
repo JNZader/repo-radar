@@ -119,6 +119,11 @@ impl AppConfig {
                     if *limit == 0 {
                         errors.push(format!("sources[{i}] huggingface limit must be > 0"));
                     }
+                    if *limit > 100 {
+                        errors.push(format!(
+                            "sources[{i}] huggingface limit {limit} exceeds maximum of 100"
+                        ));
+                    }
                     const VALID_HF: &[&str] = &["models", "datasets", "spaces", "papers"];
                     for kind in kinds {
                         if !VALID_HF.contains(&kind.as_str()) {
@@ -138,7 +143,15 @@ impl AppConfig {
                         errors.push(format!("sources[{i}] github_releases limit must be > 0"));
                     }
                     for repo in repos {
-                        if repo.split('/').count() != 2 || repo.split('/').any(|p| p.is_empty()) {
+                        let parts: Vec<&str> = repo.split('/').collect();
+                        let valid = parts.len() == 2
+                            && parts.iter().all(|p| {
+                                !p.is_empty()
+                                    && p.chars().all(|c| {
+                                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+                                    })
+                            });
+                        if !valid {
                             errors.push(format!(
                                 "sources[{i}] github_releases repo '{repo}' must be owner/repo"
                             ));

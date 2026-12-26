@@ -25,7 +25,7 @@ pub struct IngestItem {
 ///
 /// Returns `SourceError::ParseFailed` when JSON is present but invalid.
 pub fn parse_ingest_input(raw: &str, source_label: &str) -> Result<Vec<FeedEntry>, SourceError> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
@@ -47,6 +47,8 @@ pub fn parse_ingest_input(raw: &str, source_label: &str) -> Result<Vec<FeedEntry
         }
         if let Some(entry) = url_to_entry(line, None, None, source_label) {
             entries.push(entry);
+        } else {
+            eprintln!("Warning: skipping malformed ingest line: {line}");
         }
     }
     Ok(entries)
@@ -132,5 +134,12 @@ mod tests {
     #[test]
     fn empty_input_returns_empty_vec() {
         assert!(parse_ingest_input("  \n", "x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn strips_utf8_bom_before_json_detection() {
+        let raw = "\u{feff}[{\"url\":\"https://github.com/acme/tool\"}]";
+        let entries = parse_ingest_input(raw, "manual").unwrap();
+        assert_eq!(entries.len(), 1);
     }
 }

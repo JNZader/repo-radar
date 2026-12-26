@@ -3,6 +3,17 @@ use std::process::{Command, Stdio};
 
 use tempfile::TempDir;
 
+fn isolated_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-radar"));
+    cmd.env_remove("REPO_RADAR_GITHUB_TOKEN")
+        .env_remove("REPO_RADAR_GITHUB_USERNAME")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/tmp/repo-radar-test-home");
+    cmd
+}
+
 fn write_min_config(dir: &TempDir) -> std::path::PathBuf {
     let config = dir.path().join("config.toml");
     let data_dir = dir.path().join("data");
@@ -50,7 +61,7 @@ fn scan_json_stdout_empty_payload_and_logs_on_stderr() {
     let tmp = TempDir::new().unwrap();
     let config = write_min_config(&tmp);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_repo-radar"))
+    let output = isolated_cmd()
         .args([
             "--config",
             config.to_str().unwrap(),
@@ -62,9 +73,6 @@ fn scan_json_stdout_empty_payload_and_logs_on_stderr() {
             "json",
             "--stdout",
         ])
-        .env_remove("REPO_RADAR_GITHUB_TOKEN")
-        .env_remove("REPO_RADAR_GITHUB_USERNAME")
-        .env("PATH", "/usr/local/cargo/bin:/usr/bin:/bin")
         .output()
         .unwrap();
 
@@ -81,8 +89,12 @@ fn scan_json_stdout_empty_payload_and_logs_on_stderr() {
     assert!(json["items"].as_array().unwrap().is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Scan complete") || stderr.contains("config loaded") || !stderr.is_empty(),
+        stderr.contains("Scan complete"),
         "progress/logs should land on stderr, got: {stderr}"
+    );
+    assert!(
+        !stdout.contains("Scan complete"),
+        "stdout must stay machine-readable JSON: {stdout}"
     );
 }
 
@@ -97,7 +109,7 @@ fn ingest_pipeline_json_and_only_new_delta() {
     )
     .unwrap();
 
-    let first = Command::new(env!("CARGO_BIN_EXE_repo-radar"))
+    let first = isolated_cmd()
         .args([
             "--config",
             config.to_str().unwrap(),
@@ -111,9 +123,6 @@ fn ingest_pipeline_json_and_only_new_delta() {
             "--stdout",
             "--only-new",
         ])
-        .env_remove("REPO_RADAR_GITHUB_TOKEN")
-        .env_remove("REPO_RADAR_GITHUB_USERNAME")
-        .env("PATH", "/usr/local/cargo/bin:/usr/bin:/bin")
         .output()
         .unwrap();
 
@@ -129,7 +138,7 @@ fn ingest_pipeline_json_and_only_new_delta() {
         "first ingest should yield items: {json}"
     );
 
-    let second = Command::new(env!("CARGO_BIN_EXE_repo-radar"))
+    let second = isolated_cmd()
         .args([
             "--config",
             config.to_str().unwrap(),
@@ -143,9 +152,6 @@ fn ingest_pipeline_json_and_only_new_delta() {
             "--stdout",
             "--only-new",
         ])
-        .env_remove("REPO_RADAR_GITHUB_TOKEN")
-        .env_remove("REPO_RADAR_GITHUB_USERNAME")
-        .env("PATH", "/usr/local/cargo/bin:/usr/bin:/bin")
         .output()
         .unwrap();
     assert!(second.status.success());
@@ -160,7 +166,7 @@ fn feedback_ignore_suppresses_later_ingest_output() {
     let tmp = TempDir::new().unwrap();
     let config = write_min_config(&tmp);
 
-    let fb = Command::new(env!("CARGO_BIN_EXE_repo-radar"))
+    let fb = isolated_cmd()
         .args([
             "--config",
             config.to_str().unwrap(),
@@ -178,7 +184,7 @@ fn feedback_ignore_suppresses_later_ingest_output() {
         String::from_utf8_lossy(&fb.stderr)
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_repo-radar"))
+    let mut child = isolated_cmd()
         .args([
             "--config",
             config.to_str().unwrap(),
@@ -191,9 +197,6 @@ fn feedback_ignore_suppresses_later_ingest_output() {
             "json",
             "--stdout",
         ])
-        .env_remove("REPO_RADAR_GITHUB_TOKEN")
-        .env_remove("REPO_RADAR_GITHUB_USERNAME")
-        .env("PATH", "/usr/local/cargo/bin:/usr/bin:/bin")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -215,6 +218,15 @@ fn feedback_ignore_suppresses_later_ingest_output() {
         serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
     let items = json["items"].as_array().unwrap();
     assert!(
+        items.iter().any(|item| {
+            item["analysis"]["candidate"]["repo_name"]
+                .as_str()
+                .unwrap_or("")
+                == "tokio"
+        }),
+        "non-ignored repo must remain: {json}"
+    );
+    assert!(
         items.iter().all(|item| {
             item["analysis"]["candidate"]["repo_name"]
                 .as_str()
@@ -229,7 +241,7 @@ fn feedback_ignore_suppresses_later_ingest_output() {
 fn config_init_template_mentions_own_projects() {
     let tmp = TempDir::new().unwrap();
     let config = tmp.path().join("config.toml");
-    let output = Command::new(env!("CARGO_BIN_EXE_repo-radar"))
+    let output = isolated_cmd()
         .args(["--config", config.to_str().unwrap(), "config", "init"])
         .output()
         .unwrap();
@@ -237,4 +249,99 @@ fn config_init_template_mentions_own_projects() {
     let content = std::fs::read_to_string(&config).unwrap();
     assert!(content.contains("[[own_projects]]"));
     assert!(content.contains("huggingface"));
+}
+
+#[test]
+fn scan_stdout_missing_config_exits_nonzero() {
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("missing.toml");
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            missing.to_str().unwrap(),
+            "scan",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty()
+            || serde_json::from_slice::<serde_json::Value>(&output.stdout).is_err()
+    );
+}
+
+#[test]
+fn ingest_default_stdout_is_json_without_tracing() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let input = tmp.path().join("urls.txt");
+    std::fs::write(&input, "https://github.com/rust-lang/rust\n").unwrap();
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "x-social",
+            "--input",
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert!(!json["items"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn scan_accumulate_stdout_keeps_json_clean() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--accumulate",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("stdout must be JSON ({e}): {stdout}"));
+    assert!(json["items"].is_array());
+    assert!(!stdout.contains("KB accumulation"));
+}
+
+#[test]
+fn feedback_rejects_invalid_url() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "feedback",
+            "not-a-url",
+            "--ignore",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
 }

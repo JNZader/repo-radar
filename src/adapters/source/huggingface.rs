@@ -111,18 +111,32 @@ async fn fetch_huggingface(
     client: &reqwest::Client,
 ) -> Result<Vec<FeedEntry>, SourceError> {
     let mut entries = Vec::new();
+    let mut failures = 0usize;
 
     for kind in kinds {
         match kind.as_str() {
             "papers" => match fetch_papers(api_base, limit, client).await {
                 Ok(mut papers) => entries.append(&mut papers),
-                Err(e) => warn!(error = %e, "huggingface papers fetch failed, skipping"),
+                Err(e) => {
+                    failures += 1;
+                    warn!(error = %e, "huggingface papers fetch failed, skipping");
+                }
             },
             other => match fetch_repos(api_base, other, limit, client).await {
                 Ok(mut repos) => entries.append(&mut repos),
-                Err(e) => warn!(kind = other, error = %e, "huggingface fetch failed, skipping"),
+                Err(e) => {
+                    failures += 1;
+                    warn!(kind = other, error = %e, "huggingface fetch failed, skipping");
+                }
             },
         }
+    }
+
+    if failures == kinds.len() && !kinds.is_empty() {
+        return Err(SourceError::FetchFailed {
+            url: api_base.to_string(),
+            reason: "every enabled Hugging Face kind failed".into(),
+        });
     }
 
     info!(count = entries.len(), "huggingface entries fetched");
@@ -146,8 +160,10 @@ async fn fetch_repos(
         })?;
 
     if response.status().as_u16() == 429 {
-        warn!(kind, "huggingface rate limited (429), skipping");
-        return Ok(Vec::new());
+        return Err(SourceError::FetchFailed {
+            url,
+            reason: "HTTP 429 rate limited".into(),
+        });
     }
     if !response.status().is_success() {
         return Err(SourceError::FetchFailed {
@@ -156,9 +172,8 @@ async fn fetch_repos(
         });
     }
 
-    let repos: Vec<HfRepo> = response
-        .json()
-        .await
+    let bytes = read_capped_body(response, &url).await?;
+    let repos: Vec<HfRepo> = serde_json::from_slice(&bytes)
         .map_err(|e| SourceError::ParseFailed(format!("huggingface {kind}: {e}")))?;
 
     Ok(repos
@@ -183,8 +198,10 @@ async fn fetch_papers(
         })?;
 
     if response.status().as_u16() == 429 {
-        warn!("huggingface daily papers rate limited (429), skipping");
-        return Ok(Vec::new());
+        return Err(SourceError::FetchFailed {
+            url,
+            reason: "HTTP 429 rate limited".into(),
+        });
     }
     if !response.status().is_success() {
         return Err(SourceError::FetchFailed {
@@ -193,12 +210,29 @@ async fn fetch_papers(
         });
     }
 
-    let papers: Vec<HfPaperWrap> = response
-        .json()
-        .await
+    let bytes = read_capped_body(response, &url).await?;
+    let papers: Vec<HfPaperWrap> = serde_json::from_slice(&bytes)
         .map_err(|e| SourceError::ParseFailed(format!("huggingface papers: {e}")))?;
 
     Ok(papers.into_iter().filter_map(hf_paper_to_entry).collect())
+}
+
+const MAX_HF_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+async fn read_capped_body(response: reqwest::Response, url: &str) -> Result<Vec<u8>, SourceError> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| SourceError::FetchFailed {
+            url: url.to_string(),
+            reason: e.to_string(),
+        })?;
+    if bytes.len() > MAX_HF_BODY_BYTES {
+        return Err(SourceError::ParseFailed(format!(
+            "huggingface response from {url} exceeds {MAX_HF_BODY_BYTES} bytes"
+        )));
+    }
+    Ok(bytes.to_vec())
 }
 
 fn hf_repo_to_entry(kind: &str, repo: HfRepo) -> Option<FeedEntry> {
@@ -248,8 +282,9 @@ fn hf_paper_to_entry(wrap: HfPaperWrap) -> Option<FeedEntry> {
     };
 
     if let Some(gh) = github.as_deref()
-        && let Ok(url) = Url::parse(gh)
-        && url.host_str() == Some("github.com")
+        && let Some(normalized) = crate::infra::url_norm::normalize_repo_url(gh)
+        && let Ok(url) = Url::parse(&normalized)
+        && crate::infra::url_norm::github_owner_repo(&url).is_some()
     {
         return Some(FeedEntry {
             title: if title.is_empty() { id } else { title },
@@ -370,8 +405,25 @@ mod tests {
 
         let source = HuggingFaceSource::new(5, vec!["models".into()], reqwest::Client::new())
             .with_api_base(server.uri());
-        let entries = source.fetch().await.unwrap();
-        assert!(entries.is_empty());
+        let err = source.fetch().await.unwrap_err();
+        assert!(err.to_string().contains("429") || err.to_string().contains("every enabled"));
+    }
+
+    #[tokio::test]
+    async fn all_kinds_failing_returns_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let source = HuggingFaceSource::new(5, vec!["models".into()], reqwest::Client::new())
+            .with_api_base(server.uri());
+        let err = source.fetch().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("every enabled Hugging Face kind failed")
+        );
     }
 
     #[tokio::test]

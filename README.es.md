@@ -246,6 +246,14 @@ type = "huggingface"
 kinds = ["models", "datasets", "spaces", "papers"]
 limit = 20
 
+[[sources]]
+type = "github_releases"
+repos = ["rust-lang/rust"]
+limit = 10
+
+# Proyectos propios manuales (privados, en GitLab o locales). Se fusionan con
+# los repos públicos de GitHub descubiertos por la API; las entradas de config
+# pueden sobrescribir metadata y subir `weight`.
 [[own_projects]]
 name = "biogas-platform"
 description = "Plataforma de monitoreo de biogás en GitLab"

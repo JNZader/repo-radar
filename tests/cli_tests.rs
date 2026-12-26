@@ -342,7 +342,7 @@ fn parse_scan_bot_flags() {
             assert!(only_new);
             assert_eq!(top, Some(5));
             assert_eq!(min_score, Some(0.4));
-            assert_eq!(format.as_deref(), Some("json"));
+            assert_eq!(format.map(repo_radar::cli::CliFormat::as_str), Some("json"));
             assert!(stdout);
         }
         other => panic!("expected Scan, got {other:?}"),

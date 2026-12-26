@@ -1,6 +1,25 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+/// Output format accepted by bot-facing `scan`/`ingest` flags.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliFormat {
+    Json,
+    Markdown,
+    Console,
+}
+
+impl CliFormat {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Markdown => "markdown",
+            Self::Console => "console",
+        }
+    }
+}
 
 /// Feed-driven GitHub repo discovery engine.
 #[derive(Parser, Debug)]
@@ -56,8 +75,8 @@ pub enum Command {
         min_score: Option<f64>,
 
         /// Output format for ranked results (`json`, `markdown`, `console`).
-        #[arg(long)]
-        format: Option<String>,
+        #[arg(long, value_enum)]
+        format: Option<CliFormat>,
 
         /// Print filtered, ranked output to stdout (logs go to stderr).
         #[arg(long)]
@@ -91,8 +110,8 @@ pub enum Command {
         min_score: Option<f64>,
 
         /// Output format for ranked results (`json`, `markdown`, `console`).
-        #[arg(long)]
-        format: Option<String>,
+        #[arg(long, value_enum)]
+        format: Option<CliFormat>,
 
         /// Print filtered, ranked output to stdout (logs go to stderr).
         #[arg(long)]

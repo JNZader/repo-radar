@@ -45,7 +45,8 @@ pub fn apply_feedback_weights(result: &mut CrossRefResult, weights: &ScoreWeight
 
 /// Filter, score-adjust, sort, and truncate results for bot consumption.
 ///
-/// `is_seen` / `is_ignored` are consulted only when `opts.only_new` is true.
+/// Ignored URLs are always dropped. `is_seen` is consulted only when `opts.only_new` is true.
+/// Non-finite `min_score` values are treated as invalid and drop every item.
 #[must_use]
 pub fn rank_results(
     mut results: Vec<CrossRefResult>,
@@ -69,7 +70,7 @@ pub fn rank_results(
             return false;
         }
         if let Some(min) = opts.min_score
-            && item_score(result) < min
+            && (!min.is_finite() || item_score(result) < min)
         {
             return false;
         }
@@ -215,5 +216,33 @@ mod tests {
         assert!(payload.items.is_empty());
         let json = serde_json::to_value(&payload).unwrap();
         assert!(json["items"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ignored_urls_are_dropped_even_without_only_new() {
+        let ranked = rank_results(
+            vec![result("ignored", 0.9, "rss"), result("keep", 0.8, "rss")],
+            &RankOptions::default(),
+            &ScoreWeights::default(),
+            |_| false,
+            |url| url.contains("/ignored"),
+        );
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].analysis.candidate.repo_name, "keep");
+    }
+
+    #[test]
+    fn non_finite_min_score_drops_all_items() {
+        let ranked = rank_results(
+            vec![result("high", 0.9, "rss")],
+            &RankOptions {
+                min_score: Some(f64::NAN),
+                ..RankOptions::default()
+            },
+            &ScoreWeights::default(),
+            |_| false,
+            |_| false,
+        );
+        assert!(ranked.is_empty());
     }
 }

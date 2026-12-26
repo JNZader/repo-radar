@@ -76,6 +76,8 @@ where
     /// Pre-fetched summaries of the user's own repos for semantic pre-scoring.
     /// When `None`, semantic scoring is skipped and all candidates go to deep analysis.
     own_repos: Option<Vec<OwnRepoSummary>>,
+    /// When false, the caller marks seen URLs after ranking/output filtering.
+    persist_seen: bool,
 }
 
 impl<S, F, C, A, X, R> Pipeline<S, F, C, A, X, R>
@@ -109,7 +111,19 @@ where
             progress_tx,
             analyzer_config: AnalyzerConfig::default(),
             own_repos: None,
+            persist_seen: true,
         }
+    }
+
+    /// Control whether the pipeline marks processed URLs as seen.
+    pub fn with_persist_seen(mut self, persist_seen: bool) -> Self {
+        self.persist_seen = persist_seen;
+        self
+    }
+
+    /// Mutable access to the seen store so callers can mark emitted items.
+    pub fn seen_mut(&mut self) -> &mut SeenStore {
+        &mut self.seen
     }
 
     /// Attach analyzer config (controls deep-analysis top-N and min relevance).
@@ -249,13 +263,14 @@ where
         let reported = crossrefed_count;
         info!("report generated");
 
-        // Mark all processed entries as seen
-        for result in &crossrefed {
-            self.seen
-                .mark_seen(result.analysis.candidate.entry.repo_url.as_str());
+        if self.persist_seen {
+            for result in &crossrefed {
+                self.seen
+                    .mark_seen(result.analysis.candidate.entry.repo_url.as_str());
+            }
+            self.seen.save()?;
+            info!(total_seen = self.seen.len(), "seen store saved");
         }
-        self.seen.save()?;
-        info!(total_seen = self.seen.len(), "seen store saved");
 
         self.emit_progress("complete", 100, "Scan complete");
 
@@ -400,13 +415,14 @@ where
         let reported = crossrefed_count;
         info!("report generated");
 
-        // Mark all processed entries as seen
-        for result in &crossrefed {
-            self.seen
-                .mark_seen(result.analysis.candidate.entry.repo_url.as_str());
+        if self.persist_seen {
+            for result in &crossrefed {
+                self.seen
+                    .mark_seen(result.analysis.candidate.entry.repo_url.as_str());
+            }
+            self.seen.save()?;
+            info!(total_seen = self.seen.len(), "seen store saved");
         }
-        self.seen.save()?;
-        info!(total_seen = self.seen.len(), "seen store saved");
 
         self.emit_progress("complete", 100, "Scan complete");
 

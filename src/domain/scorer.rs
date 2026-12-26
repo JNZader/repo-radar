@@ -126,15 +126,28 @@ fn language_overlap(topics: &[String], description: Option<&str>, own: &OwnRepoS
     let topic_hit = topics
         .iter()
         .any(|t| langs.iter().any(|l| t.eq_ignore_ascii_case(l)));
-    let desc_hit = description.is_some_and(|d| {
-        let lower = d.to_ascii_lowercase();
-        langs.iter().any(|l| lower.contains(l))
-    });
+    let desc_hit = description.is_some_and(|d| langs.iter().any(|l| language_mentioned(d, l)));
     match (topic_hit, desc_hit) {
         (true, true) => 1.0,
         (true, false) | (false, true) => 0.6,
         (false, false) => 0.0,
     }
+}
+
+fn language_mentioned(text: &str, language: &str) -> bool {
+    let needle = language.to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if needle.contains('+') || needle.contains('#') {
+        return lower
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '(' | ')'))
+            .any(|token| token == needle);
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| token == needle)
 }
 
 /// Partial topic overlap: counts topics that are substrings of each other.
@@ -343,5 +356,24 @@ mod tests {
             (score_html - score_plain).abs() < 0.1,
             "HTML vs plain should be close: html={score_html}, plain={score_plain}"
         );
+    }
+
+    #[test]
+    fn language_overlap_requires_word_boundaries() {
+        let mut own = own("tool", Some("unrelated project"), &[]);
+        own.languages = vec!["go".into(), "c".into(), "r".into()];
+        let score = semantic_score(Some("a catalog of categories"), &[], &[own]);
+        assert!(
+            score < 0.05,
+            "substring language matches must not fire: {score}"
+        );
+    }
+
+    #[test]
+    fn language_overlap_matches_cpp_and_csharp_tokens() {
+        let mut own = own("engine", Some("written in C++"), &[]);
+        own.languages = vec!["c++".into()];
+        let score = semantic_score(Some("a C++ physics engine"), &[], &[own]);
+        assert!(score > 0.0, "C++ token should match: {score}");
     }
 }
