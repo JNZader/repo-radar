@@ -102,9 +102,12 @@ fn parse_trending_html(html: &str, _language: Option<&str>) -> Vec<FeedEntry> {
         };
 
         if let Some(entry) = extract_repo_from_article(chunk)
-            && !entries.iter().any(|e: &FeedEntry| e.repo_url == entry.repo_url) {
-                entries.push(entry);
-            }
+            && !entries
+                .iter()
+                .any(|e: &FeedEntry| e.repo_url == entry.repo_url)
+        {
+            entries.push(entry);
+        }
 
         // Advance past the opening <article tag
         search = &rest[1..];
@@ -132,9 +135,7 @@ fn extract_repo_from_article(chunk: &str) -> Option<FeedEntry> {
             if segments.len() == 2 && !segments[0].is_empty() && !segments[1].is_empty() {
                 let owner = segments[0];
                 let repo = segments[1];
-                if let Ok(repo_url) =
-                    Url::parse(&format!("https://github.com/{owner}/{repo}"))
-                {
+                if let Ok(repo_url) = Url::parse(&format!("https://github.com/{owner}/{repo}")) {
                     return Some(FeedEntry {
                         title: format!("{owner}/{repo}"),
                         repo_url,
@@ -201,8 +202,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/trending"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(sample_trending_html(&server.uri())),
+                ResponseTemplate::new(200).set_body_string(sample_trending_html(&server.uri())),
             )
             .mount(&server)
             .await;
@@ -274,13 +274,13 @@ mod tests {
     #[test]
     fn trending_url_construction() {
         let source = GitHubTrendingSource::new(None, "daily".into(), reqwest::Client::new());
-        assert_eq!(source.trending_url(), "https://github.com/trending?since=daily");
-
-        let source = GitHubTrendingSource::new(
-            Some("rust".into()),
-            "weekly".into(),
-            reqwest::Client::new(),
+        assert_eq!(
+            source.trending_url(),
+            "https://github.com/trending?since=daily"
         );
+
+        let source =
+            GitHubTrendingSource::new(Some("rust".into()), "weekly".into(), reqwest::Client::new());
         assert_eq!(
             source.trending_url(),
             "https://github.com/trending/rust?since=weekly"

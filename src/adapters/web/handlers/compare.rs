@@ -4,9 +4,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 
 use crate::adapters::web::AppState;
-use crate::adapters::web::templates::{
-    build_compare_data, CompareTemplate, ErrorTemplate,
-};
+use crate::adapters::web::templates::{CompareTemplate, ErrorTemplate, build_compare_data};
 
 /// GET /compare/{owner}/{repo} — render the comparison view for a discovered repo.
 pub async fn compare_view(
@@ -32,9 +30,9 @@ pub async fn compare_view(
     drop(guard);
 
     // Find the CrossRefResult matching owner/repo
-    let result = results.iter().find(|r| {
-        r.analysis.candidate.owner == owner && r.analysis.candidate.repo_name == repo
-    });
+    let result = results
+        .iter()
+        .find(|r| r.analysis.candidate.owner == owner && r.analysis.candidate.repo_name == repo);
 
     let Some(result) = result else {
         let tmpl = ErrorTemplate {
@@ -58,9 +56,10 @@ pub async fn compare_view(
         unique_topics,
     };
 
-    Html(tmpl.render().unwrap_or_else(|e| {
-        format!("<h1>Template error</h1><p>{e}</p>")
-    }))
+    Html(
+        tmpl.render()
+            .unwrap_or_else(|e| format!("<h1>Template error</h1><p>{e}</p>")),
+    )
     .into_response()
 }
 
@@ -227,6 +226,9 @@ mod tests {
             .unwrap()
             .to_bytes();
         let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(text.contains("No scan results"), "should indicate no scan results");
+        assert!(
+            text.contains("No scan results"),
+            "should indicate no scan results"
+        );
     }
 }

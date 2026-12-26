@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::infra::atomic::{ExclusiveLock, atomic_write};
 use crate::infra::error::PipelineError;
+use crate::infra::url_norm::normalize_repo_url;
 
 /// Tracks which repo URLs have already been processed, persisted as JSON.
 #[derive(Debug)]
@@ -17,20 +19,8 @@ impl SeenStore {
     ///
     /// Returns `PipelineError::SeenStore` if the file exists but cannot be read or parsed.
     pub fn load(path: &Path) -> Result<Self, PipelineError> {
-        let seen = if path.exists() {
-            let content = std::fs::read_to_string(path).map_err(|e| {
-                PipelineError::SeenStore(format!("reading {}: {e}", path.display()))
-            })?;
-            serde_json::from_str::<Vec<String>>(&content)
-                .map_err(|e| PipelineError::SeenStore(format!("parsing {}: {e}", path.display())))?
-                .into_iter()
-                .collect()
-        } else {
-            HashSet::new()
-        };
-
         Ok(Self {
-            seen,
+            seen: read_urls(path)?,
             path: path.to_path_buf(),
         })
     }
@@ -46,32 +36,46 @@ impl SeenStore {
         self.seen.insert(url.to_string());
     }
 
-    /// Persist to disk using atomic write (temp file + rename).
+    /// Persist to disk using a unique temp file, exclusive lock, and atomic rename.
+    ///
+    /// Reloads the on-disk set first so concurrent `scan` / `ingest` / `mark-seen`
+    /// processes merge instead of losing entries.
     ///
     /// # Errors
     ///
-    /// Returns `PipelineError::SeenStore` if writing or renaming fails.
-    pub fn save(&self) -> Result<(), PipelineError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                PipelineError::SeenStore(format!("creating dir {}: {e}", parent.display()))
-            })?;
-        }
-
-        let urls: Vec<&String> = self.seen.iter().collect();
-        let json = serde_json::to_string_pretty(&urls)
-            .map_err(|e| PipelineError::SeenStore(format!("serializing: {e}")))?;
-
-        // Atomic write: write to temp file then rename
-        let tmp_path = self.path.with_extension("tmp");
-        std::fs::write(&tmp_path, &json).map_err(|e| {
-            PipelineError::SeenStore(format!("writing {}: {e}", tmp_path.display()))
-        })?;
-        std::fs::rename(&tmp_path, &self.path).map_err(|e| {
-            PipelineError::SeenStore(format!("renaming to {}: {e}", self.path.display()))
-        })?;
-
+    /// Returns `PipelineError::SeenStore` if locking, reading, writing, or renaming fails.
+    pub fn save(&mut self) -> Result<(), PipelineError> {
+        let _lock = ExclusiveLock::acquire(&self.path)?;
+        let mut merged = read_urls(&self.path)?;
+        merged.extend(self.seen.iter().cloned());
+        write_urls(&self.path, &merged)?;
+        self.seen = merged;
         Ok(())
+    }
+
+    /// Normalize `url` when possible and record both the canonical and raw forms.
+    pub fn mark_normalized(&mut self, url: &str) {
+        if let Some(normalized) = normalize_repo_url(url) {
+            self.mark_seen(&normalized);
+        }
+        self.mark_seen(url);
+    }
+
+    /// Locked read-modify-write that records `urls` without dropping concurrent updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PipelineError::SeenStore` if locking or persistence fails.
+    pub fn merge_urls(
+        path: &Path,
+        urls: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Self, PipelineError> {
+        let mut store = Self::load(path)?;
+        for url in urls {
+            store.mark_normalized(url.as_ref());
+        }
+        store.save()?;
+        Ok(store)
     }
 
     /// Number of seen URLs.
@@ -91,6 +95,28 @@ impl SeenStore {
     pub fn urls(&self) -> std::collections::HashSet<String> {
         self.seen.clone()
     }
+}
+
+fn read_urls(path: &Path) -> Result<HashSet<String>, PipelineError> {
+    if !path.exists() {
+        return Ok(HashSet::new());
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| PipelineError::SeenStore(format!("reading {}: {e}", path.display())))?;
+    Ok(serde_json::from_str::<Vec<String>>(&content)
+        .map_err(|e| PipelineError::SeenStore(format!("parsing {}: {e}", path.display())))?
+        .into_iter()
+        .collect())
+}
+
+fn write_urls(path: &Path, seen: &HashSet<String>) -> Result<(), PipelineError> {
+    let mut urls: Vec<&String> = seen.iter().collect();
+    urls.sort();
+    let json = serde_json::to_string_pretty(&urls)
+        .map_err(|e| PipelineError::SeenStore(format!("serializing: {e}")))?;
+    atomic_write(path, json.as_bytes())
+        .map_err(|e| PipelineError::SeenStore(format!("writing {}: {e}", path.display())))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -178,6 +204,51 @@ mod tests {
 
         // Verify no temp file left behind
         assert!(!path.with_extension("tmp").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.path()
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn concurrent_saves_merge_without_losing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seen.json");
+        let path_a = path.clone();
+        let path_b = path.clone();
+        let a = std::thread::spawn(move || {
+            for i in 0..40 {
+                let mut store = SeenStore::load(&path_a).unwrap();
+                store.mark_seen(&format!("https://github.com/a/repo-{i}"));
+                store.save().unwrap();
+            }
+        });
+        let b = std::thread::spawn(move || {
+            for i in 0..40 {
+                let mut store = SeenStore::load(&path_b).unwrap();
+                store.mark_seen(&format!("https://github.com/b/repo-{i}"));
+                store.save().unwrap();
+            }
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+
+        let loaded = SeenStore::load(&path).unwrap();
+        assert_eq!(
+            loaded.len(),
+            80,
+            "concurrent writers must merge, not clobber"
+        );
+        for i in 0..40 {
+            assert!(loaded.is_seen(&format!("https://github.com/a/repo-{i}")));
+            assert!(loaded.is_seen(&format!("https://github.com/b/repo-{i}")));
+        }
     }
 
     #[test]

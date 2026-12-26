@@ -19,7 +19,10 @@ pub use self::markdown::MarkdownReporter;
 pub struct NoopReporter;
 
 impl Reporter for NoopReporter {
-    fn report(&self, _results: &[CrossRefResult]) -> impl Future<Output = Result<(), ReporterError>> + Send {
+    fn report(
+        &self,
+        _results: &[CrossRefResult],
+    ) -> impl Future<Output = Result<(), ReporterError>> + Send {
         async { Ok(()) }
     }
 }
@@ -33,7 +36,10 @@ pub enum ReporterAdapter {
 }
 
 impl Reporter for ReporterAdapter {
-    fn report(&self, results: &[CrossRefResult]) -> impl Future<Output = Result<(), ReporterError>> + Send {
+    fn report(
+        &self,
+        results: &[CrossRefResult],
+    ) -> impl Future<Output = Result<(), ReporterError>> + Send {
         async move {
             match self {
                 Self::Noop(r) => r.report(results).await,

@@ -10,7 +10,8 @@ use crate::adapters::source::{
 use crate::config::{AppConfig, SourceConfig};
 use crate::domain::model::{CrossRefResult, FeedEntry, OwnRepoSummary};
 use crate::domain::own_projects::merge_own_projects;
-use crate::domain::ranking::{BotOutput, RankOptions, bot_output, rank_results};
+use crate::domain::ranking::{BotOutput, RankOptions, bot_output_with_sources, rank_results};
+use crate::domain::source::SourceFetchStatus;
 use crate::infra::seen::SeenStore;
 use crate::infra::sqlite_kb::SqliteKb;
 use crate::infra::url_norm::{normalize_parsed_url, normalize_repo_url, url_matches_ignore};
@@ -25,6 +26,7 @@ pub struct BotFlags {
     pub max_per_repo: Option<usize>,
     pub format: Option<String>,
     pub stdout: bool,
+    pub no_mark_seen: bool,
 }
 
 impl BotFlags {
@@ -51,6 +53,18 @@ impl BotFlags {
             || self.min_score.is_some()
             || self.max_per_source.is_some()
             || self.max_per_repo.is_some()
+    }
+
+    /// Pipeline should persist seen URLs only for non-ranking interactive scans.
+    #[must_use]
+    pub fn persist_seen_in_pipeline(&self) -> bool {
+        !self.ranking_requested() && !self.no_mark_seen
+    }
+
+    /// Ranking paths mark emitted URLs after output unless `--no-mark-seen` is set.
+    #[must_use]
+    pub fn should_mark_ranked_seen(&self) -> bool {
+        self.ranking_requested() && !self.no_mark_seen
     }
 
     /// True when scan/ingest is acting as a bot collector rather than interactive deep analysis.
@@ -255,9 +269,18 @@ pub fn snapshot_seen(seen: &SeenStore, urls: impl IntoIterator<Item = String>) -
 
 /// Render ranked results for stdout.
 pub fn render_stdout(results: &[CrossRefResult], format: &str) -> Result<String, String> {
+    render_stdout_with_sources(results, format, &SourceFetchStatus::default())
+}
+
+/// Render ranked results, including per-source fetch metadata in JSON payloads.
+pub fn render_stdout_with_sources(
+    results: &[CrossRefResult],
+    format: &str,
+    status: &SourceFetchStatus,
+) -> Result<String, String> {
     match format {
         "json" => {
-            let payload: BotOutput = bot_output(results.to_vec());
+            let payload: BotOutput = bot_output_with_sources(results.to_vec(), status);
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
         }
         "console" => Ok(render_console(results)),
@@ -393,6 +416,8 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(value["count"], 0);
         assert!(value["items"].as_array().unwrap().is_empty());
+        assert!(value["sources_ok"].as_array().unwrap().is_empty());
+        assert!(value["sources_failed"].as_array().unwrap().is_empty());
     }
 
     #[test]

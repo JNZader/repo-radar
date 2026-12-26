@@ -35,10 +35,7 @@ impl Reporter for ConsoleReporter {
                 return Ok(());
             }
 
-            println!(
-                "\n{:─<80}",
-                "".bold()
-            );
+            println!("\n{:─<80}", "".bold());
             println!(
                 " {:<30} {:>8} {:<15} {:<12} {:>6} {:>8}",
                 "Repository".bold().cyan(),
@@ -83,10 +80,7 @@ impl Reporter for ConsoleReporter {
             }
 
             println!("{:─<80}", "".bold());
-            println!(
-                " {} results displayed\n",
-                results.len().to_string().bold()
-            );
+            println!(" {} results displayed\n", results.len().to_string().bold());
 
             Ok(())
         }
@@ -99,9 +93,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::domain::model::{
-        AnalysisResult, FeedEntry, RepoCandidate, RepoMatch,
-    };
+    use crate::domain::model::{AnalysisResult, FeedEntry, RepoCandidate, RepoMatch};
 
     fn sample_crossref_result() -> CrossRefResult {
         CrossRefResult {
@@ -109,8 +101,7 @@ mod tests {
                 candidate: RepoCandidate {
                     entry: FeedEntry {
                         title: "awesome-tool".into(),
-                        repo_url: Url::parse("https://github.com/owner/awesome-tool")
-                            .unwrap(),
+                        repo_url: Url::parse("https://github.com/owner/awesome-tool").unwrap(),
                         description: Some("A great tool".into()),
                         published: Some(Utc::now()),
                         source_name: "GitHub Trending".into(),

@@ -109,12 +109,8 @@ impl RepoCache {
         let json = serde_json::to_string_pretty(&self.entries)
             .map_err(|e| PipelineError::Cache(format!("serializing cache: {e}")))?;
 
-        let tmp_path = self.path.with_extension("tmp");
-        std::fs::write(&tmp_path, &json)
-            .map_err(|e| PipelineError::Cache(format!("writing {}: {e}", tmp_path.display())))?;
-        std::fs::rename(&tmp_path, &self.path).map_err(|e| {
-            PipelineError::Cache(format!("renaming to {}: {e}", self.path.display()))
-        })?;
+        crate::infra::atomic::atomic_write(&self.path, json.as_bytes())
+            .map_err(|e| PipelineError::Cache(format!("writing {}: {e}", self.path.display())))?;
 
         Ok(())
     }

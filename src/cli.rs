@@ -100,6 +100,10 @@ pub enum Command {
         /// Print filtered, ranked output to stdout (logs go to stderr).
         #[arg(long)]
         stdout: bool,
+
+        /// Emit ranked results without recording newly emitted URLs in SeenStore.
+        #[arg(long)]
+        no_mark_seen: bool,
     },
 
     /// Ingest external/social URLs through the same discovery pipeline.
@@ -143,6 +147,20 @@ pub enum Command {
         /// Print filtered, ranked output to stdout (logs go to stderr).
         #[arg(long)]
         stdout: bool,
+
+        /// Emit ranked results without recording newly emitted URLs in SeenStore.
+        #[arg(long)]
+        no_mark_seen: bool,
+    },
+
+    /// Record repository URLs as seen after a successful delivery.
+    MarkSeen {
+        /// Repository URLs to record. Combined with `--input` when both are set.
+        urls: Vec<String>,
+
+        /// Path to newline-delimited URLs. Use `-` for stdin.
+        #[arg(long)]
+        input: Option<String>,
     },
 
     /// Record whether a discovered URL was useful or should be ignored.

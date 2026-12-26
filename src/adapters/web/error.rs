@@ -93,22 +93,17 @@ pub fn into_negotiated_response(error: WebError, headers: &HeaderMap) -> Respons
     } else {
         let tmpl = ErrorTemplate {
             status_code: status.as_u16(),
-            title: status
-                .canonical_reason()
-                .unwrap_or("Error")
-                .to_string(),
+            title: status.canonical_reason().unwrap_or("Error").to_string(),
             message: error.message().to_string(),
         };
-        let html = tmpl
-            .render()
-            .unwrap_or_else(|_| {
-                format!(
-                    "<html><body><h1>{} {}</h1><p>{}</p></body></html>",
-                    status.as_u16(),
-                    status.canonical_reason().unwrap_or("Error"),
-                    error.message()
-                )
-            });
+        let html = tmpl.render().unwrap_or_else(|_| {
+            format!(
+                "<html><body><h1>{} {}</h1><p>{}</p></body></html>",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("Error"),
+                error.message()
+            )
+        });
         (status, axum::response::Html(html)).into_response()
     }
 }
@@ -152,8 +147,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, "application/json".parse().unwrap());
 
-        let response =
-            into_negotiated_response(WebError::NotFound("gone".into()), &headers);
+        let response = into_negotiated_response(WebError::NotFound("gone".into()), &headers);
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let body = response.into_body();
@@ -167,8 +161,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, "text/html".parse().unwrap());
 
-        let response =
-            into_negotiated_response(WebError::NotFound("gone".into()), &headers);
+        let response = into_negotiated_response(WebError::NotFound("gone".into()), &headers);
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let body = response.into_body();

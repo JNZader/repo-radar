@@ -8,11 +8,12 @@ use crate::config::AnalyzerConfig;
 use crate::domain::analyzer::Analyzer;
 use crate::domain::categorizer::Categorizer;
 use crate::domain::crossref::CrossRef;
+use crate::domain::dedup::dedup_feed_entries;
 use crate::domain::filter::Filter;
 use crate::domain::model::OwnRepoSummary;
 use crate::domain::reporter::Reporter;
 use crate::domain::scorer::semantic_score;
-use crate::domain::source::Source;
+use crate::domain::source::{Source, SourceFetchStatus};
 use crate::infra::error::PipelineError;
 use crate::infra::seen::SeenStore;
 use crate::kb_pipeline::{KbPipeline, KbReport};
@@ -35,6 +36,7 @@ pub struct PipelineReport {
     pub analyzed: usize,
     pub crossrefed: usize,
     pub reported: usize,
+    pub source_status: SourceFetchStatus,
 }
 
 impl std::fmt::Display for PipelineReport {
@@ -165,6 +167,13 @@ where
         self.emit_progress("fetch", 10, "Fetching feeds...");
         info!("fetching entries from source");
         let entries = self.source.fetch().await?;
+        let source_status = self.source.fetch_status();
+        if source_status.all_failed() {
+            return Err(PipelineError::Source(
+                crate::infra::error::SourceError::AllFailed(source_status.failure_summary()),
+            ));
+        }
+        let entries = dedup_feed_entries(entries);
         let entries_fetched = entries.len();
         info!(count = entries_fetched, "entries fetched");
 
@@ -172,7 +181,12 @@ where
         // Deduplicate against seen store
         let new_entries: Vec<_> = entries
             .into_iter()
-            .filter(|e| !self.seen.is_seen(e.repo_url.as_str()))
+            .filter(|e| {
+                !self.seen.is_seen(e.repo_url.as_str())
+                    && !self
+                        .seen
+                        .is_seen(&crate::infra::url_norm::normalize_parsed_url(&e.repo_url))
+            })
             .collect();
         let entries_new = new_entries.len();
         info!(count = entries_new, "new entries (not previously seen)");
@@ -282,6 +296,7 @@ where
             analyzed: analyzed_count,
             crossrefed: crossrefed_count,
             reported,
+            source_status,
         };
 
         Ok((report, crossrefed))
@@ -314,13 +329,25 @@ where
         self.emit_progress("fetch", 10, "Fetching feeds...");
         info!("fetching entries from source");
         let entries = self.source.fetch().await?;
+        let source_status = self.source.fetch_status();
+        if source_status.all_failed() {
+            return Err(PipelineError::Source(
+                crate::infra::error::SourceError::AllFailed(source_status.failure_summary()),
+            ));
+        }
+        let entries = dedup_feed_entries(entries);
         let entries_fetched = entries.len();
         info!(count = entries_fetched, "entries fetched");
 
         self.emit_progress("dedupe", 20, "Deduplicating entries...");
         let new_entries: Vec<_> = entries
             .into_iter()
-            .filter(|e| !self.seen.is_seen(e.repo_url.as_str()))
+            .filter(|e| {
+                !self.seen.is_seen(e.repo_url.as_str())
+                    && !self
+                        .seen
+                        .is_seen(&crate::infra::url_norm::normalize_parsed_url(&e.repo_url))
+            })
             .collect();
         let entries_new = new_entries.len();
         info!(count = entries_new, "new entries (not previously seen)");
@@ -434,6 +461,7 @@ where
             analyzed: analyzed_count,
             crossrefed: crossrefed_count,
             reported,
+            source_status,
         };
 
         Ok((report, crossrefed, kb_report))
@@ -454,6 +482,7 @@ mod tests {
             analyzed: 40,
             crossrefed: 30,
             reported: 25,
+            source_status: SourceFetchStatus::default(),
         };
         let output = format!("{report}");
         assert!(output.contains("100"));
@@ -481,6 +510,7 @@ mod tests {
             analyzed: 0,
             crossrefed: 0,
             reported: 0,
+            source_status: SourceFetchStatus::default(),
         };
         assert_eq!(report.entries_fetched, 0);
         assert_eq!(report.entries_new, 0);
@@ -748,6 +778,7 @@ mod tests {
             analyzed: 3,
             crossrefed: 3,
             reported: 3,
+            source_status: SourceFetchStatus::default(),
         };
         let output = format!("{report}");
         assert!(
@@ -838,6 +869,65 @@ mod tests {
         assert!(
             results.is_empty(),
             "interactive deep analysis still applies min_relevance when top_n > 0"
+        );
+    }
+
+    struct DuplicateUrlSource;
+    impl Source for DuplicateUrlSource {
+        async fn fetch(&self) -> Result<Vec<FeedEntry>, crate::infra::error::SourceError> {
+            use url::Url;
+            Ok(vec![
+                FeedEntry {
+                    title: "repo".into(),
+                    repo_url: Url::parse("https://github.com/owner/shared").unwrap(),
+                    description: None,
+                    published: None,
+                    source_name: "github-trending".into(),
+                },
+                FeedEntry {
+                    title: "shared repo".into(),
+                    repo_url: Url::parse("https://www.github.com/Owner/Shared").unwrap(),
+                    description: Some("from hn".into()),
+                    published: None,
+                    source_name: "hackernews".into(),
+                },
+            ])
+        }
+        fn name(&self) -> &'static str {
+            "dup-source"
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_dedups_same_repo_from_multiple_sources() {
+        use crate::adapters::analyzer::NoopAnalyzer;
+        use crate::adapters::categorizer::NoopCategorizer;
+        use crate::adapters::crossref::NoopCrossRef;
+        use crate::adapters::reporter::NoopReporter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen = SeenStore::load(&dir.path().join("seen.json")).unwrap();
+        let mut pipeline = Pipeline::new(
+            DuplicateUrlSource,
+            crate::adapters::filter::PassThroughFilter,
+            NoopCategorizer,
+            NoopAnalyzer,
+            NoopCrossRef,
+            NoopReporter,
+            seen,
+            None,
+        );
+
+        let (report, results) = pipeline.run().await.unwrap();
+        assert_eq!(report.entries_fetched, 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].analysis.candidate.entry.source_name,
+            "github-trending"
+        );
+        assert_eq!(
+            results[0].analysis.candidate.entry.description.as_deref(),
+            Some("from hn")
         );
     }
 }

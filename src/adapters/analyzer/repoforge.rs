@@ -29,10 +29,7 @@ impl RepoforgeAnalyzer {
     #[must_use]
     pub fn new(repoforge_path: PathBuf, timeout_secs: u64) -> Self {
         Self {
-            runner: RepoforgeRunner::new(
-                repoforge_path,
-                Duration::from_secs(timeout_secs),
-            ),
+            runner: RepoforgeRunner::new(repoforge_path, Duration::from_secs(timeout_secs)),
             git_path: PathBuf::from("git"),
         }
     }
@@ -166,10 +163,7 @@ fn strip_html(text: &str) -> String {
         }
     }
     // Collapse multiple spaces and trim.
-    result
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    result.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parse the tech stack from a `repoforge export` markdown output.
@@ -225,18 +219,20 @@ fn parse_key_definitions(markdown: &str) -> Vec<String> {
         }
         // Try bold: **name**
         if let Some(rest) = item.strip_prefix("**")
-            && let Some(end) = rest.find("**") {
-                let name = &rest[..end];
-                if !name.is_empty() {
-                    results.push(name.to_string());
-                    continue;
-                }
+            && let Some(end) = rest.find("**")
+        {
+            let name = &rest[..end];
+            if !name.is_empty() {
+                results.push(name.to_string());
+                continue;
             }
+        }
         // Fallback: first word
         if let Some(word) = item.split_whitespace().next()
-            && !word.is_empty() {
-                results.push(word.to_string());
-            }
+            && !word.is_empty()
+        {
+            results.push(word.to_string());
+        }
     }
 
     results
@@ -293,8 +289,8 @@ mod tests {
 
     #[tokio::test]
     async fn happy_path_parses_markdown_output() {
-        let analyzer = RepoforgeAnalyzer::new(fixture_path("fake_repoforge.sh"), 10)
-            .with_git_path(fake_git());
+        let analyzer =
+            RepoforgeAnalyzer::new(fixture_path("fake_repoforge.sh"), 10).with_git_path(fake_git());
         let candidates = vec![sample_candidate("https://github.com/owner/test-repo")];
 
         let results = analyzer.analyze(candidates).await.unwrap();
@@ -346,8 +342,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_candidates_returns_empty_vec() {
-        let analyzer = RepoforgeAnalyzer::new(fixture_path("fake_repoforge.sh"), 10)
-            .with_git_path(fake_git());
+        let analyzer =
+            RepoforgeAnalyzer::new(fixture_path("fake_repoforge.sh"), 10).with_git_path(fake_git());
 
         let results = analyzer.analyze(vec![]).await.unwrap();
 

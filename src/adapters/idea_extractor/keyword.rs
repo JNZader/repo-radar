@@ -3,9 +3,7 @@ use std::collections::HashSet;
 use chrono::Utc;
 
 use crate::domain::idea_extractor::IdeaExtractor;
-use crate::domain::model::{
-    CrossRefResult, Idea, IdeaImpact, IdeaKind, IdeaReport,
-};
+use crate::domain::model::{CrossRefResult, Idea, IdeaImpact, IdeaKind, IdeaReport};
 use crate::infra::error::IdeaError;
 
 /// Keyword-based idea extractor that maps crossref results into actionable ideas.
@@ -81,9 +79,7 @@ impl KeywordIdeaExtractor {
                 )
             }
             IdeaKind::GapFill => {
-                format!(
-                    "Fill gaps in {target_repo} using approaches from {source_repo}. {summary}"
-                )
+                format!("Fill gaps in {target_repo} using approaches from {source_repo}. {summary}")
             }
             IdeaKind::TechAdoption => {
                 let tech = if tech_stack.is_empty() {
@@ -131,8 +127,7 @@ impl IdeaExtractor for KeywordIdeaExtractor {
                     &analysis.key_features,
                     &analysis.tech_stack,
                 );
-                let impact =
-                    Self::estimate_impact(matched.relevance, analysis.key_features.len());
+                let impact = Self::estimate_impact(matched.relevance, analysis.key_features.len());
 
                 let description = Self::build_description(
                     &kind,
@@ -244,7 +239,14 @@ mod tests {
     #[test]
     fn extract_no_matches_returns_empty_ideas() {
         let extractor = KeywordIdeaExtractor::default();
-        let result = sample_crossref("test-repo", Some("Rust"), &["cli"], &["fast"], &["tokio"], vec![]);
+        let result = sample_crossref(
+            "test-repo",
+            Some("Rust"),
+            &["cli"],
+            &["fast"],
+            &["tokio"],
+            vec![],
+        );
         let report = extractor.extract(&[result]).unwrap();
         assert_eq!(report.total_ideas, 0);
         assert_eq!(report.repos_analyzed, 1);

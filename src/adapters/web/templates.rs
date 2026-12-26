@@ -95,7 +95,12 @@ pub fn relevance_color(relevance: f64) -> &'static str {
 }
 
 /// Return the sort direction toggle for a column header.
-pub fn toggle_dir(current_sort: &str, current_dir: &str, column: &str, default_dir: &str) -> &'static str {
+pub fn toggle_dir(
+    current_sort: &str,
+    current_dir: &str,
+    column: &str,
+    default_dir: &str,
+) -> &'static str {
     if current_sort == column {
         if current_dir == default_dir {
             if default_dir == "asc" { "desc" } else { "asc" }
@@ -114,7 +119,11 @@ pub fn toggle_dir(current_sort: &str, current_dir: &str, column: &str, default_d
 /// Return the sort indicator arrow for a column.
 pub fn sort_indicator(current_sort: &str, current_dir: &str, column: &str) -> &'static str {
     if current_sort == column {
-        if current_dir == "asc" { "\u{25B2}" } else { "\u{25BC}" }
+        if current_dir == "asc" {
+            "\u{25B2}"
+        } else {
+            "\u{25BC}"
+        }
     } else {
         ""
     }
@@ -260,7 +269,9 @@ impl MatchDetail {
 }
 
 /// Build comparison data from a CrossRefResult.
-pub fn build_compare_data(result: &CrossRefResult) -> (DiscoveredRepo, Vec<MatchDetail>, Vec<String>) {
+pub fn build_compare_data(
+    result: &CrossRefResult,
+) -> (DiscoveredRepo, Vec<MatchDetail>, Vec<String>) {
     let candidate = &result.analysis.candidate;
 
     let discovered = DiscoveredRepo {
@@ -696,9 +707,21 @@ mod tests {
     #[test]
     fn build_compare_data_multiple_matches_all_preserved() {
         let matches = vec![
-            RepoMatch { own_repo: "user/a".into(), relevance: 0.9, reason: "reason-a".into() },
-            RepoMatch { own_repo: "user/b".into(), relevance: 0.7, reason: "reason-b".into() },
-            RepoMatch { own_repo: "user/c".into(), relevance: 0.5, reason: "reason-c".into() },
+            RepoMatch {
+                own_repo: "user/a".into(),
+                relevance: 0.9,
+                reason: "reason-a".into(),
+            },
+            RepoMatch {
+                own_repo: "user/b".into(),
+                relevance: 0.7,
+                reason: "reason-b".into(),
+            },
+            RepoMatch {
+                own_repo: "user/c".into(),
+                relevance: 0.5,
+                reason: "reason-c".into(),
+            },
         ];
         let result = make_crossref_result("owner", "repo", 0.8, vec![], matches);
         let (_discovered, match_details, _unique_topics) = build_compare_data(&result);
@@ -730,8 +753,7 @@ mod tests {
                 candidate: RepoCandidate {
                     entry: FeedEntry {
                         title: name.to_string(),
-                        repo_url: Url::parse(&format!("https://github.com/owner/{name}"))
-                            .unwrap(),
+                        repo_url: Url::parse(&format!("https://github.com/owner/{name}")).unwrap(),
                         description: Some("A test repo".into()),
                         published: Some(Utc::now()),
                         source_name: "GitHub Trending".into(),

@@ -34,15 +34,24 @@ impl MarkdownReporter {
         )
         .expect("write to String cannot fail");
 
-        writeln!(buf, "**URL:** {}", candidate.entry.repo_url).expect("write to String cannot fail");
-        writeln!(buf, "**Stars:** {} | **Language:** {} | **Category:** {}", candidate.stars, candidate.language.as_deref().unwrap_or("N/A"), candidate.category)
+        writeln!(buf, "**URL:** {}", candidate.entry.repo_url)
             .expect("write to String cannot fail");
+        writeln!(
+            buf,
+            "**Stars:** {} | **Language:** {} | **Category:** {}",
+            candidate.stars,
+            candidate.language.as_deref().unwrap_or("N/A"),
+            candidate.category
+        )
+        .expect("write to String cannot fail");
 
         if !candidate.topics.is_empty() {
-            writeln!(buf, "**Topics:** {}", candidate.topics.join(", ")).expect("write to String cannot fail");
+            writeln!(buf, "**Topics:** {}", candidate.topics.join(", "))
+                .expect("write to String cannot fail");
         }
 
-        writeln!(buf, "\n### Summary\n\n{}", analysis.summary).expect("write to String cannot fail");
+        writeln!(buf, "\n### Summary\n\n{}", analysis.summary)
+            .expect("write to String cannot fail");
 
         if !analysis.key_features.is_empty() {
             writeln!(buf, "\n### Key Features\n").expect("write to String cannot fail");
@@ -61,8 +70,14 @@ impl MarkdownReporter {
         if !result.matched_repos.is_empty() {
             writeln!(buf, "\n### Matched Repos\n").expect("write to String cannot fail");
             for m in &result.matched_repos {
-                writeln!(buf, "- **{}** ({:.0}%): {}", m.own_repo, m.relevance * 100.0, m.reason)
-                    .expect("write to String cannot fail");
+                writeln!(
+                    buf,
+                    "- **{}** ({:.0}%): {}",
+                    m.own_repo,
+                    m.relevance * 100.0,
+                    m.reason
+                )
+                .expect("write to String cannot fail");
             }
         }
 
@@ -87,7 +102,11 @@ impl Reporter for MarkdownReporter {
             "# Repo Radar Report\n\nNo results found.\n".to_string()
         } else {
             let mut sorted: Vec<&CrossRefResult> = results.iter().collect();
-            sorted.sort_by(|a, b| b.overall_relevance.partial_cmp(&a.overall_relevance).unwrap_or(std::cmp::Ordering::Equal));
+            sorted.sort_by(|a, b| {
+                b.overall_relevance
+                    .partial_cmp(&a.overall_relevance)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
 
             let mut buf = String::from("# Repo Radar Report\n\n");
             for result in sorted {
@@ -230,7 +249,10 @@ mod tests {
         let pos_high = content.find("## high-tool").unwrap();
         let pos_mid = content.find("## mid-tool").unwrap();
         let pos_low = content.find("## low-tool").unwrap();
-        assert!(pos_high < pos_mid, "high-tool should appear before mid-tool");
+        assert!(
+            pos_high < pos_mid,
+            "high-tool should appear before mid-tool"
+        );
         assert!(pos_mid < pos_low, "mid-tool should appear before low-tool");
     }
 

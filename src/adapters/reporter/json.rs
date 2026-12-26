@@ -106,9 +106,19 @@ mod tests {
 
         // Find the generated report file
         let mut entries = tokio::fs::read_dir(dir.path()).await.unwrap();
-        let entry = entries.next_entry().await.unwrap().expect("report file must exist");
+        let entry = entries
+            .next_entry()
+            .await
+            .unwrap()
+            .expect("report file must exist");
         let path = entry.path();
-        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("report-"));
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("report-")
+        );
         assert!(path.extension().unwrap() == "json");
 
         let contents = tokio::fs::read_to_string(&path).await.unwrap();
@@ -172,7 +182,11 @@ mod tests {
         reporter.report(&[]).await.unwrap();
 
         let mut entries = tokio::fs::read_dir(dir.path()).await.unwrap();
-        let entry = entries.next_entry().await.unwrap().expect("report file must exist");
+        let entry = entries
+            .next_entry()
+            .await
+            .unwrap()
+            .expect("report file must exist");
         let contents = tokio::fs::read_to_string(entry.path()).await.unwrap();
 
         assert_eq!(contents, "[]");

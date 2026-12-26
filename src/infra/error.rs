@@ -8,6 +8,8 @@ pub enum SourceError {
     ParseFailed(String),
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),
+    #[error("all enabled sources failed: {0}")]
+    AllFailed(String),
 }
 
 #[derive(Debug, Error)]
@@ -149,10 +151,7 @@ mod tests {
             repo: "owner/repo".into(),
             reason: "crash".into(),
         };
-        assert_eq!(
-            err.to_string(),
-            "repoforge failed for owner/repo: crash"
-        );
+        assert_eq!(err.to_string(), "repoforge failed for owner/repo: crash");
     }
 
     #[test]
@@ -321,7 +320,11 @@ mod tests {
 
         // All distinct
         let unique: std::collections::HashSet<&String> = displays.iter().collect();
-        assert_eq!(unique.len(), displays.len(), "all display strings should be distinct");
+        assert_eq!(
+            unique.len(),
+            displays.len(),
+            "all display strings should be distinct"
+        );
     }
 
     #[test]

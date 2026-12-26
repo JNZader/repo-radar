@@ -49,7 +49,7 @@ repo-radar scan
 
 ## CLI Commands
 
-Available subcommands: `scan`, `ingest`, `feedback`, `report`, `ideas`, `diff`, `compare`, `serve`, `config`.
+Available subcommands: `scan`, `ingest`, `mark-seen`, `feedback`, `report`, `ideas`, `diff`, `compare`, `serve`, `config`.
 
 ### `scan`
 
@@ -74,7 +74,8 @@ Flags:
 - `--max-per-repo <N>` — keep at most `N` ranked items that share the same base repository (`N` ≥ 1), so several release tags of one repo cannot fill `--top`. Applied in score order before `--top`.
 - `--min-score <f64>` — drop items below this relevance score.
 - `--format <json|markdown|console>` — format used when printing ranked output.
-- `--stdout` — print the filtered, ranked payload to stdout. Logs and progress go to stderr so `--format json --stdout` stays machine-readable. An empty delta still emits valid JSON with `"items": []` and exit code 0.
+- `--stdout` — print the filtered, ranked payload to stdout. Logs and progress go to stderr so `--format json --stdout` stays machine-readable. An empty delta still emits valid JSON with `"items": []` and exit code 0. JSON payloads also include `sources_ok` and `sources_failed`. If every enabled source fails, the process exits non-zero and writes a clear error to stderr.
+- `--no-mark-seen` — run the full pipeline and emit ranked results without writing newly emitted URLs into `SeenStore`. `--only-new` still consults the existing seen set.
 
 ```sh
 repo-radar scan --only-new --top 10 --max-per-source 2 --max-per-repo 1 --min-score 0.3 --format json --stdout
@@ -89,7 +90,19 @@ repo-radar ingest --source x-social --input urls.txt --format json --stdout
 printf 'https://github.com/owner/repo\n' | repo-radar ingest --source x-social --input - --only-new --stdout
 ```
 
-`--input` accepts newline-delimited URLs or a JSON array of `{ url, title?, summary?, source_url?, tags? }`. The same `--only-new`, `--top`, `--max-per-source`, `--max-per-repo`, `--min-score`, `--format`, and `--stdout` flags as `scan` apply.
+`--input` accepts newline-delimited URLs or a JSON array of `{ url, title?, summary?, source_url?, tags? }`. The same `--only-new`, `--top`, `--max-per-source`, `--max-per-repo`, `--min-score`, `--format`, `--stdout`, and `--no-mark-seen` flags as `scan` apply.
+
+### `mark-seen`
+
+Record repository URLs in `SeenStore` after a bot has successfully delivered them. URLs are normalized and merged with a locked read-modify-write so concurrent `scan` / `ingest` / `mark-seen` processes do not lose entries.
+
+```sh
+repo-radar mark-seen https://github.com/owner/repo
+printf 'https://github.com/owner/repo\n' | repo-radar mark-seen --input -
+repo-radar scan --only-new --no-mark-seen --format json --stdout
+# deliver the payload, then:
+repo-radar mark-seen --input delivered-urls.txt
+```
 
 ### `feedback`
 

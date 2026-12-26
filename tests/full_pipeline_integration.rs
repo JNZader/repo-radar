@@ -134,25 +134,24 @@ async fn full_pipeline_source_filter_analyzer_crossref_reporter() {
     // 1. RSS feed mock — one entry pointing to owner/test-repo
     Mock::given(method("GET"))
         .and(path("/feed.xml"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(atom_feed_single(&server.uri(), "owner", "test-repo")),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(atom_feed_single(
+            &server.uri(),
+            "owner",
+            "test-repo",
+        )))
         .mount(&server)
         .await;
 
     // 2. GitHub repos API mock for filter (GET /repos/owner/test-repo)
     Mock::given(method("GET"))
         .and(path("/repos/owner/test-repo"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(github_repo_json(
-                "owner",
-                "test-repo",
-                500,
-                Some("Rust"),
-                &["cli", "async"],
-            )),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(github_repo_json(
+            "owner",
+            "test-repo",
+            500,
+            Some("Rust"),
+            &["cli", "async"],
+        )))
         .mount(&server)
         .await;
 
@@ -216,32 +215,50 @@ async fn full_pipeline_source_filter_analyzer_crossref_reporter() {
     // Categorizer: Keyword-based categorizer
     let categorizer = repo_radar::adapters::categorizer::KeywordCategorizer::new();
 
-    let mut pipeline = Pipeline::new(source, filter, categorizer, analyzer, crossref, reporter, seen, None);
+    let mut pipeline = Pipeline::new(
+        source,
+        filter,
+        categorizer,
+        analyzer,
+        crossref,
+        reporter,
+        seen,
+        None,
+    );
     let (report, _results) = pipeline.run().await.unwrap();
 
     // Source fetched 1 entry (the atom feed has 1 GitHub entry)
     assert_eq!(report.entries_fetched, 1, "should fetch 1 entry from RSS");
     assert_eq!(report.entries_new, 1, "1 new entry (first run)");
     // Filter passes it through (500 stars > 10 min, not fork, not archived)
-    assert_eq!(report.candidates_filtered, 1, "repo passes all filter criteria");
+    assert_eq!(
+        report.candidates_filtered, 1,
+        "repo passes all filter criteria"
+    );
     // Analyzer is Noop — passes candidates through with empty analysis fields
-    assert_eq!(report.analyzed, 1, "noop analyzer passes candidates through");
+    assert_eq!(
+        report.analyzed, 1,
+        "noop analyzer passes candidates through"
+    );
     // CrossRef: NoopCrossRef wraps results with no matches
     assert_eq!(report.crossrefed, 1, "noop crossref wraps analysis results");
     assert_eq!(report.reported, 1);
 
     // Verify MarkdownReporter produced a .md file in the output directory
-    assert!(report_dir.exists(), "report output directory should be created");
+    assert!(
+        report_dir.exists(),
+        "report output directory should be created"
+    );
     let md_files: Vec<_> = std::fs::read_dir(&report_dir)
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .is_some_and(|ext| ext == "md")
-        })
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
         .collect();
-    assert_eq!(md_files.len(), 1, "exactly one .md report file should exist");
+    assert_eq!(
+        md_files.len(),
+        1,
+        "exactly one .md report file should exist"
+    );
 
     let content = std::fs::read_to_string(md_files[0].path()).unwrap();
     assert!(

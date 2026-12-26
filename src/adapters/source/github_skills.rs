@@ -51,7 +51,6 @@ impl GitHubSkillsSource {
             limit,
         }
     }
-
 }
 
 /// GitHub Code Search API response.
@@ -135,8 +134,10 @@ async fn fetch_skill_repos(
         });
     }
 
-    let search_result: CodeSearchResponse =
-        response.json().await.map_err(|e| SourceError::ParseFailed(e.to_string()))?;
+    let search_result: CodeSearchResponse = response
+        .json()
+        .await
+        .map_err(|e| SourceError::ParseFailed(e.to_string()))?;
 
     let mut entries = Vec::new();
     let mut seen_repos = std::collections::HashSet::new();
@@ -161,7 +162,12 @@ async fn fetch_skill_repos(
             .description
             .as_ref()
             .map(|d| format!("[skill] {} ({}★)", d, repo.stargazers_count))
-            .or_else(|| Some(format!("[skill] Agent skill repo ({}★)", repo.stargazers_count)));
+            .or_else(|| {
+                Some(format!(
+                    "[skill] Agent skill repo ({}★)",
+                    repo.stargazers_count
+                ))
+            });
 
         let published = repo
             .updated_at
@@ -278,9 +284,7 @@ fn parse_skill_description(desc: Option<&str>) -> (Option<String>, u64) {
     };
 
     // Strip the [skill] prefix
-    let text = desc
-        .strip_prefix("[skill] ")
-        .unwrap_or(desc);
+    let text = desc.strip_prefix("[skill] ").unwrap_or(desc);
 
     // Extract stars from trailing `(N★)` pattern
     if let Some(star_start) = text.rfind('(') {
@@ -289,11 +293,7 @@ fn parse_skill_description(desc: Option<&str>) -> (Option<String>, u64) {
             let star_str = &after[..star_end];
             if let Ok(stars) = star_str.parse::<u64>() {
                 let clean = text[..star_start].trim().to_string();
-                let clean = if clean.is_empty() {
-                    None
-                } else {
-                    Some(clean)
-                };
+                let clean = if clean.is_empty() { None } else { Some(clean) };
                 return (clean, stars);
             }
         }
@@ -355,18 +355,12 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/search/code"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(code_search_response_json()),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(code_search_response_json()))
             .mount(&server)
             .await;
 
-        let source = GitHubSkillsSource::new_with_base(
-            reqwest::Client::new(),
-            None,
-            30,
-            server.uri(),
-        );
+        let source =
+            GitHubSkillsSource::new_with_base(reqwest::Client::new(), None, 30, server.uri());
 
         let entries = source.fetch().await.unwrap();
 
@@ -387,12 +381,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let source = GitHubSkillsSource::new_with_base(
-            reqwest::Client::new(),
-            None,
-            30,
-            server.uri(),
-        );
+        let source =
+            GitHubSkillsSource::new_with_base(reqwest::Client::new(), None, 30, server.uri());
 
         let result = source.fetch().await;
         assert!(result.is_err());
@@ -413,12 +403,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let source = GitHubSkillsSource::new_with_base(
-            reqwest::Client::new(),
-            None,
-            30,
-            server.uri(),
-        );
+        let source =
+            GitHubSkillsSource::new_with_base(reqwest::Client::new(), None, 30, server.uri());
 
         let entries = source.fetch().await.unwrap();
         assert!(entries.is_empty());
@@ -444,9 +430,15 @@ mod tests {
 
     #[test]
     fn categorize_skill_detects_ai_agents() {
-        assert_eq!(categorize_skill("agent-testing", Some("AI agent tools")), "Testing");
+        assert_eq!(
+            categorize_skill("agent-testing", Some("AI agent tools")),
+            "Testing"
+        );
         assert_eq!(categorize_skill("llm-skill", None), "AI Agents");
-        assert_eq!(categorize_skill("prompt-eng", Some("prompt engineering")), "AI Agents");
+        assert_eq!(
+            categorize_skill("prompt-eng", Some("prompt engineering")),
+            "AI Agents"
+        );
     }
 
     #[test]

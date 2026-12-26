@@ -201,9 +201,10 @@ pub struct ConfigTemplate {
 pub async fn config_page(State(state): State<AppState>) -> Html<String> {
     let sections = build_config_sections(&state.config);
     let tmpl = ConfigTemplate { sections };
-    Html(tmpl.render().unwrap_or_else(|e| {
-        format!("<h1>Template error</h1><p>{e}</p>")
-    }))
+    Html(
+        tmpl.render()
+            .unwrap_or_else(|e| format!("<h1>Template error</h1><p>{e}</p>")),
+    )
 }
 
 /// GET /api/config — return config as JSON (secrets masked).
@@ -297,9 +298,10 @@ pub async fn reports_page(State(state): State<AppState>) -> Html<String> {
         reports,
         has_reports,
     };
-    Html(tmpl.render().unwrap_or_else(|e| {
-        format!("<h1>Template error</h1><p>{e}</p>")
-    }))
+    Html(
+        tmpl.render()
+            .unwrap_or_else(|e| format!("<h1>Template error</h1><p>{e}</p>")),
+    )
 }
 
 // ── Report detail page ──────────────────────────────────────────────
@@ -314,15 +316,16 @@ pub struct ReportDetailTemplate {
 }
 
 /// GET /reports/:id — render a single report.
-pub async fn report_detail(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+pub async fn report_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let output_dir = &state.config.reporter.output_dir;
 
     // Sanitize: prevent path traversal
     if id.contains("..") || id.contains('/') || id.contains('\\') {
-        return (StatusCode::BAD_REQUEST, Html("Invalid report ID".to_string())).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Html("Invalid report ID".to_string()),
+        )
+            .into_response();
     }
 
     // Try known extensions
@@ -361,10 +364,7 @@ pub async fn report_detail(
             .into_response();
     };
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("txt");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
     let format = ext.to_string();
     let is_json = ext == "json";
 
@@ -390,9 +390,10 @@ pub async fn report_detail(
         is_json,
     };
 
-    Html(tmpl.render().unwrap_or_else(|e| {
-        format!("<h1>Template error</h1><p>{e}</p>")
-    }))
+    Html(
+        tmpl.render()
+            .unwrap_or_else(|e| format!("<h1>Template error</h1><p>{e}</p>")),
+    )
     .into_response()
 }
 
@@ -631,7 +632,11 @@ mod tests {
     #[tokio::test]
     async fn report_detail_markdown() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("weekly.md"), "# Weekly Report\n\nSome content").unwrap();
+        std::fs::write(
+            dir.path().join("weekly.md"),
+            "# Weekly Report\n\nSome content",
+        )
+        .unwrap();
 
         let app = router(test_state_with_output_dir(dir.path().to_path_buf()));
         let response = app

@@ -120,8 +120,7 @@ pub fn compute_diff(
             let delta = result_b.overall_relevance - result_a.overall_relevance;
 
             // New ideas: in B but not in A (exact string match)
-            let ideas_a: std::collections::HashSet<&String> =
-                result_a.ideas.iter().collect();
+            let ideas_a: std::collections::HashSet<&String> = result_a.ideas.iter().collect();
             let new_ideas: Vec<String> = result_b
                 .ideas
                 .iter()
@@ -233,10 +232,7 @@ mod tests {
         );
 
         assert_eq!(diff.new_repos.len(), 1, "should find 1 new repo");
-        assert_eq!(
-            diff.new_repos[0].analysis.candidate.repo_name,
-            "new-repo"
-        );
+        assert_eq!(diff.new_repos[0].analysis.candidate.repo_name, "new-repo");
 
         assert_eq!(diff.removed_repos.len(), 1, "should find 1 removed repo");
         assert_eq!(
@@ -257,12 +253,7 @@ mod tests {
         // delta exactly 0.05 → changed
         let results_a = vec![make_result("owner", "exact", 0.5, vec![])];
         let results_b_exact = vec![make_result("owner", "exact", 0.55, vec![])];
-        let diff = compute_diff(
-            make_meta("a"),
-            make_meta("b"),
-            &results_a,
-            &results_b_exact,
-        );
+        let diff = compute_diff(make_meta("a"), make_meta("b"), &results_a, &results_b_exact);
         assert_eq!(
             diff.changed_repos.len(),
             1,
@@ -347,7 +338,10 @@ mod tests {
 
         let diff = compute_diff(make_meta("a"), make_meta("b"), &results_a, &results_b);
 
-        assert!(diff.changed_repos.is_empty(), "identical scores must not produce changed repos");
+        assert!(
+            diff.changed_repos.is_empty(),
+            "identical scores must not produce changed repos"
+        );
         assert_eq!(diff.unchanged_count, 2);
         assert!(diff.new_repos.is_empty());
         assert!(diff.removed_repos.is_empty());
@@ -357,17 +351,17 @@ mod tests {
     fn test_large_diff_mixed_categories() {
         // 10 repos: 4 new, 3 removed, 2 changed (delta >= 0.05), 1 unchanged
         let results_a: Vec<_> = vec![
-            make_result("owner", "stable", 0.5, vec![]),       // unchanged (delta=0)
-            make_result("owner", "changed-up", 0.4, vec![]),   // delta +0.2 → changed
+            make_result("owner", "stable", 0.5, vec![]), // unchanged (delta=0)
+            make_result("owner", "changed-up", 0.4, vec![]), // delta +0.2 → changed
             make_result("owner", "changed-down", 0.8, vec![]), // delta -0.2 → changed
             make_result("owner", "removed-1", 0.6, vec![]),
             make_result("owner", "removed-2", 0.7, vec![]),
             make_result("owner", "removed-3", 0.5, vec![]),
         ];
         let results_b: Vec<_> = vec![
-            make_result("owner", "stable", 0.5, vec![]),        // unchanged
-            make_result("owner", "changed-up", 0.6, vec![]),    // delta +0.2
-            make_result("owner", "changed-down", 0.6, vec![]),  // delta -0.2
+            make_result("owner", "stable", 0.5, vec![]), // unchanged
+            make_result("owner", "changed-up", 0.6, vec![]), // delta +0.2
+            make_result("owner", "changed-down", 0.6, vec![]), // delta -0.2
             make_result("owner", "new-1", 0.9, vec![]),
             make_result("owner", "new-2", 0.85, vec![]),
             make_result("owner", "new-3", 0.75, vec![]),
@@ -388,8 +382,15 @@ mod tests {
         );
 
         // Changed repos sorted by absolute delta descending
-        let deltas: Vec<f64> = diff.changed_repos.iter().map(|r| r.score_delta.abs()).collect();
-        assert!(deltas[0] >= deltas[deltas.len() - 1], "changed_repos must be sorted by |delta| desc");
+        let deltas: Vec<f64> = diff
+            .changed_repos
+            .iter()
+            .map(|r| r.score_delta.abs())
+            .collect();
+        assert!(
+            deltas[0] >= deltas[deltas.len() - 1],
+            "changed_repos must be sorted by |delta| desc"
+        );
     }
 
     #[test]
@@ -400,7 +401,10 @@ mod tests {
 
         let diff = compute_diff(make_meta("a"), make_meta("b"), &results_a, &results_b);
 
-        assert!(diff.changed_repos.is_empty(), "delta < 0.05 must be unchanged");
+        assert!(
+            diff.changed_repos.is_empty(),
+            "delta < 0.05 must be unchanged"
+        );
         assert_eq!(diff.unchanged_count, 1);
     }
 
@@ -413,7 +417,10 @@ mod tests {
         let diff = compute_diff(make_meta("a"), make_meta("b"), &results_a, &results_b);
 
         assert_eq!(diff.changed_repos.len(), 1);
-        assert!(diff.changed_repos[0].score_delta < 0.0, "negative delta expected");
+        assert!(
+            diff.changed_repos[0].score_delta < 0.0,
+            "negative delta expected"
+        );
         assert!(
             (diff.changed_repos[0].score_delta - (-0.1)).abs() < 1e-10,
             "delta should be -0.1"

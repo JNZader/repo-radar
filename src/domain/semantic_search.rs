@@ -32,15 +32,14 @@ pub struct SearchResult {
 
 /// Common English stop words filtered during tokenization.
 const STOP_WORDS: &[&str] = &[
-    "the", "a", "an", "is", "of", "for", "in", "to", "with", "and", "or", "be",
-    "at", "by", "from", "this", "that", "on", "are", "as", "it", "its", "was",
-    "were", "has", "have", "had", "not", "but", "if", "so", "can", "will", "do",
-    "does", "did", "been", "being", "would", "could", "should", "may", "might",
-    "shall", "must", "need", "use", "used", "using", "which", "what", "when",
-    "where", "who", "how", "than", "then", "also", "just", "like", "into",
-    "about", "up", "out", "no", "only", "very", "more", "most", "some", "any",
-    "all", "each", "every", "both", "few", "many", "much", "own", "other",
-    "such", "our", "your", "they", "them", "their", "we", "you", "he", "she",
+    "the", "a", "an", "is", "of", "for", "in", "to", "with", "and", "or", "be", "at", "by", "from",
+    "this", "that", "on", "are", "as", "it", "its", "was", "were", "has", "have", "had", "not",
+    "but", "if", "so", "can", "will", "do", "does", "did", "been", "being", "would", "could",
+    "should", "may", "might", "shall", "must", "need", "use", "used", "using", "which", "what",
+    "when", "where", "who", "how", "than", "then", "also", "just", "like", "into", "about", "up",
+    "out", "no", "only", "very", "more", "most", "some", "any", "all", "each", "every", "both",
+    "few", "many", "much", "own", "other", "such", "our", "your", "they", "them", "their", "we",
+    "you", "he", "she",
 ];
 
 /// In-memory semantic search index using TF-IDF scoring.
@@ -240,7 +239,11 @@ mod tests {
     #[test]
     fn stop_words_only_query_returns_empty() {
         let mut index = SemanticIndex::new();
-        index.add_document(make_doc("owner/repo", "test", "efficient graph traversal algorithm"));
+        index.add_document(make_doc(
+            "owner/repo",
+            "test",
+            "efficient graph traversal algorithm",
+        ));
         let results = index.search("the a an is", 10);
         assert!(results.is_empty());
     }
@@ -366,7 +369,11 @@ mod tests {
     fn idf_weights_rare_terms_higher() {
         let mut index = SemanticIndex::new();
         // "rust" appears in all docs (low IDF), "quantum" appears in one (high IDF)
-        index.add_document(make_doc("owner/quantum", "test", "quantum computing in rust"));
+        index.add_document(make_doc(
+            "owner/quantum",
+            "test",
+            "quantum computing in rust",
+        ));
         index.add_document(make_doc("owner/web", "test", "web framework in rust"));
         index.add_document(make_doc("owner/cli", "test", "command line tool in rust"));
 
@@ -379,7 +386,11 @@ mod tests {
     #[test]
     fn no_match_returns_empty() {
         let mut index = SemanticIndex::new();
-        index.add_document(make_doc("owner/repo", "test", "web framework for JavaScript"));
+        index.add_document(make_doc(
+            "owner/repo",
+            "test",
+            "web framework for JavaScript",
+        ));
         let results = index.search("quantum computing", 10);
         assert!(results.is_empty());
     }
@@ -421,7 +432,11 @@ mod tests {
     #[test]
     fn duplicate_query_terms_handled() {
         let mut index = SemanticIndex::new();
-        index.add_document(make_doc("owner/repo", "test", "graph algorithms graph theory"));
+        index.add_document(make_doc(
+            "owner/repo",
+            "test",
+            "graph algorithms graph theory",
+        ));
 
         let results = index.search("graph graph graph", 10);
         assert_eq!(results.len(), 1);
