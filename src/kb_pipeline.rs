@@ -8,6 +8,7 @@ use crate::adapters::kb::{KbAnalyzerAdapter, KnowledgeBaseAdapter};
 use crate::domain::kb::{KbAnalyzer, KnowledgeBase};
 use crate::domain::model::RepoCandidate;
 use crate::infra::repoforge::RepoforgeRunner;
+use crate::infra::url_norm::github_owner_repo;
 
 /// Summary statistics returned after a KB accumulation run.
 #[derive(Debug, Clone, Default)]
@@ -83,6 +84,13 @@ impl KbPipeline {
         let mut analyzed = 0usize;
         let mut skipped = 0usize;
         let mut failed = 0usize;
+        let repoforge_available = command_available(&self.runner.path);
+        if !repoforge_available {
+            warn!(
+                path = %self.runner.path.display(),
+                "repoforge binary not found; persisting candidate metadata without clone/export"
+            );
+        }
 
         for candidate in &candidates {
             let owner = &candidate.owner;
@@ -116,6 +124,29 @@ impl KbPipeline {
                 }
             }
 
+            let is_github = github_owner_repo(&candidate.entry.repo_url).is_some();
+            if !is_github || !repoforge_available {
+                match self.kb.persist_candidate(candidate).await {
+                    Ok(()) => {
+                        info!(
+                            repo = %format!("{owner}/{repo_name}"),
+                            github = is_github,
+                            "kb stored metadata without clone/export"
+                        );
+                        analyzed += 1;
+                    }
+                    Err(e) => {
+                        warn!(
+                            repo = %format!("{owner}/{repo_name}"),
+                            error = %e,
+                            "kb metadata persist failed"
+                        );
+                        failed += 1;
+                    }
+                }
+                continue;
+            }
+
             // Step 2: shallow-clone into TempDir
             let tmp_dir = match tempfile::TempDir::new() {
                 Ok(d) => d,
@@ -138,8 +169,7 @@ impl KbPipeline {
                 .stderr(Stdio::null())
                 .output();
 
-            let clone_output = match tokio::time::timeout(self.runner.timeout, clone_future).await
-            {
+            let clone_output = match tokio::time::timeout(self.runner.timeout, clone_future).await {
                 Ok(Ok(out)) => out,
                 Ok(Err(e)) => {
                     warn!(
@@ -266,12 +296,16 @@ pub fn build_kb_pipeline(
     let repoforge_bin = repoforge_path.unwrap_or_else(|| PathBuf::from("repoforge"));
     let runner = RepoforgeRunner::new(repoforge_bin, Duration::from_secs(timeout_secs));
 
-    Ok(KbPipeline::new(
-        kb,
-        analyzer,
-        runner,
-        PathBuf::from("git"),
-    ))
+    Ok(KbPipeline::new(kb, analyzer, runner, PathBuf::from("git")))
+}
+
+fn command_available(path: &std::path::Path) -> bool {
+    if path.is_absolute() || path.components().count() > 1 {
+        return path.is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(path).is_file()))
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -283,9 +317,35 @@ mod tests {
     use super::*;
     use crate::adapters::kb::{LlmKbAnalyzer, NoopKb, NoopKbAnalyzer, SqliteKnowledgeBase};
     use crate::domain::kb::KnowledgeBase;
-    use crate::domain::model::{FeedEntry, KbAnalysis, KbAnalysisStatus, RepoCandidate, RepoCategory};
+    use crate::domain::model::{
+        FeedEntry, KbAnalysis, KbAnalysisStatus, RepoCandidate, RepoCategory,
+    };
     use chrono::TimeZone;
+    use std::path::Path;
     use url::Url;
+
+    fn make_hf_candidate(owner: &str, name: &str) -> RepoCandidate {
+        RepoCandidate {
+            entry: FeedEntry {
+                title: name.to_string(),
+                repo_url: Url::parse(&format!("https://huggingface.co/datasets/{owner}/{name}"))
+                    .unwrap(),
+                description: Some("dataset".into()),
+                published: None,
+                source_name: "huggingface-datasets".into(),
+            },
+            stars: 0,
+            language: None,
+            topics: vec![],
+            fork: false,
+            archived: false,
+            owner: "hf:dataset".into(),
+            repo_name: format!("{owner}/{name}"),
+            category: RepoCategory::default(),
+            semantic_score: 0.0,
+            pushed_at: None,
+        }
+    }
 
     fn make_candidate(owner: &str, repo: &str) -> RepoCandidate {
         RepoCandidate {
@@ -398,10 +458,7 @@ mod tests {
         p
     }
 
-    fn fixture_pipeline(
-        kb: KnowledgeBaseAdapter,
-        analyzer: KbAnalyzerAdapter,
-    ) -> KbPipeline {
+    fn fixture_pipeline(kb: KnowledgeBaseAdapter, analyzer: KbAnalyzerAdapter) -> KbPipeline {
         KbPipeline::new(
             kb,
             analyzer,
@@ -425,19 +482,25 @@ mod tests {
         c2.pushed_at = Some(t);
 
         kb_adapter
-            .upsert_repo(&c1, KbAnalysis {
-                what: "cached".into(),
-                status: KbAnalysisStatus::Complete,
-                ..Default::default()
-            })
+            .upsert_repo(
+                &c1,
+                KbAnalysis {
+                    what: "cached".into(),
+                    status: KbAnalysisStatus::Complete,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("pre-upsert repo-a");
         kb_adapter
-            .upsert_repo(&c2, KbAnalysis {
-                what: "cached".into(),
-                status: KbAnalysisStatus::Complete,
-                ..Default::default()
-            })
+            .upsert_repo(
+                &c2,
+                KbAnalysis {
+                    what: "cached".into(),
+                    status: KbAnalysisStatus::Complete,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("pre-upsert repo-b");
 
@@ -524,5 +587,66 @@ mod tests {
         assert_eq!(report.failed, 1, "first repo must fail due to HTTP 500");
         assert_eq!(report.analyzed, 2, "remaining two repos must succeed");
         assert_eq!(report.skipped, 0);
+    }
+
+    #[tokio::test]
+    async fn accumulate_skips_clone_for_non_github_urls() {
+        let (kb_adapter, guard) = sqlite_kb_adapter();
+        let pipeline = KbPipeline::new(
+            KnowledgeBaseAdapter::Sqlite(kb_adapter),
+            KbAnalyzerAdapter::Noop(NoopKbAnalyzer),
+            RepoforgeRunner::new(PathBuf::from("false"), Duration::from_secs(5)),
+            PathBuf::from("false"),
+        );
+
+        let candidate = make_hf_candidate("openai", "gsm8k");
+        let report = pipeline.accumulate(vec![candidate]).await;
+        assert_eq!(report.total, 1);
+        assert_eq!(
+            report.analyzed, 1,
+            "HF metadata must persist without git clone"
+        );
+        assert_eq!(report.failed, 0);
+
+        let kb = crate::infra::sqlite_kb::SqliteKb::open(guard.path()).unwrap();
+        let stored = kb.get("hf:dataset/openai/gsm8k").unwrap();
+        assert!(stored.is_some(), "HF candidate must be stored in SQLite");
+    }
+
+    #[tokio::test]
+    async fn accumulate_persists_metadata_when_repoforge_is_missing() {
+        let (kb_adapter, guard) = sqlite_kb_adapter();
+        let pipeline = KbPipeline::new(
+            KnowledgeBaseAdapter::Sqlite(kb_adapter),
+            KbAnalyzerAdapter::Noop(NoopKbAnalyzer),
+            RepoforgeRunner::new(
+                PathBuf::from("repoforge-definitely-missing-xyz"),
+                Duration::from_secs(5),
+            ),
+            PathBuf::from("false"),
+        );
+
+        let candidates = vec![
+            make_candidate("owner", "repo-a"),
+            make_candidate("owner", "repo-b"),
+            make_hf_candidate("openai", "gsm8k"),
+        ];
+        let report = pipeline.accumulate(candidates).await;
+        assert_eq!(report.total, 3);
+        assert_eq!(report.analyzed, 3);
+        assert_eq!(report.failed, 0);
+
+        let kb = crate::infra::sqlite_kb::SqliteKb::open(guard.path()).unwrap();
+        assert!(kb.get("owner/repo-a").unwrap().is_some());
+        assert!(kb.get("owner/repo-b").unwrap().is_some());
+        assert!(kb.get("hf:dataset/openai/gsm8k").unwrap().is_some());
+    }
+
+    #[test]
+    fn command_available_detects_missing_binary() {
+        assert!(!command_available(Path::new(
+            "repoforge-definitely-missing-xyz"
+        )));
+        assert!(command_available(Path::new("false")));
     }
 }

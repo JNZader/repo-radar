@@ -34,6 +34,12 @@ pub trait KnowledgeBase: Send + Sync {
         query: &str,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<KbSearchResult>, KbError>> + Send;
+
+    /// Persist candidate metadata without running clone/export/LLM analysis.
+    fn persist_candidate(
+        &self,
+        candidate: &RepoCandidate,
+    ) -> impl Future<Output = Result<(), KbError>> + Send;
 }
 
 /// Port for generating structured LLM analysis from repository content.

@@ -39,12 +39,12 @@ impl KnowledgeBase for NoopKb {
         Ok(true)
     }
 
-    async fn search(
-        &self,
-        _query: &str,
-        _limit: usize,
-    ) -> Result<Vec<KbSearchResult>, KbError> {
+    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<KbSearchResult>, KbError> {
         Ok(vec![])
+    }
+
+    async fn persist_candidate(&self, _candidate: &RepoCandidate) -> Result<(), KbError> {
+        Ok(())
     }
 }
 
@@ -159,6 +159,25 @@ impl KnowledgeBase for KnowledgeBaseAdapter {
             }
         }
     }
+
+    fn persist_candidate(
+        &self,
+        candidate: &RepoCandidate,
+    ) -> impl Future<Output = Result<(), KbError>> + Send {
+        let candidate = candidate.clone();
+        let sqlite = if let Self::Sqlite(inner) = self {
+            Some(inner.clone())
+        } else {
+            None
+        };
+        async move {
+            if let Some(inner) = sqlite {
+                inner.persist_candidate(&candidate).await
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Enum dispatch for `KbAnalyzer` — avoids `Box<dyn KbAnalyzer>` in callers
@@ -207,8 +226,8 @@ impl KbAnalyzer for KbAnalyzerAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use url::Url;
     use crate::domain::model::{FeedEntry, RepoCategory};
+    use url::Url;
 
     fn make_candidate() -> RepoCandidate {
         RepoCandidate {

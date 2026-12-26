@@ -8,7 +8,8 @@ use crate::infra::url_norm::{github_owner_repo, normalize_parsed_url};
 /// One item accepted by `repo-radar ingest` JSON input.
 #[derive(Debug, Clone, Deserialize)]
 pub struct IngestItem {
-    pub url: String,
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -31,12 +32,22 @@ pub fn parse_ingest_input(raw: &str, source_label: &str) -> Result<Vec<FeedEntry
     }
 
     if trimmed.starts_with('[') {
-        let items: Vec<IngestItem> = serde_json::from_str(trimmed)
+        let values: Vec<serde_json::Value> = serde_json::from_str(trimmed)
             .map_err(|e| SourceError::ParseFailed(format!("ingest JSON: {e}")))?;
-        return Ok(items
-            .into_iter()
-            .filter_map(|item| ingest_item_to_entry(item, source_label))
-            .collect());
+        let mut entries = Vec::new();
+        for (index, value) in values.into_iter().enumerate() {
+            match serde_json::from_value::<IngestItem>(value) {
+                Ok(item) => {
+                    if let Some(entry) = ingest_item_to_entry(item, source_label, index) {
+                        entries.push(entry);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Warning: skipping ingest JSON item {index}: {e}");
+                }
+            }
+        }
+        return Ok(entries);
     }
 
     let mut entries = Vec::new();
@@ -48,13 +59,17 @@ pub fn parse_ingest_input(raw: &str, source_label: &str) -> Result<Vec<FeedEntry
         if let Some(entry) = url_to_entry(line, None, None, source_label) {
             entries.push(entry);
         } else {
-            eprintln!("Warning: skipping malformed ingest line: {line}");
+            eprintln!("Warning: skipping malformed ingest URL: {line}");
         }
     }
     Ok(entries)
 }
 
-fn ingest_item_to_entry(item: IngestItem, source_label: &str) -> Option<FeedEntry> {
+fn ingest_item_to_entry(item: IngestItem, source_label: &str, index: usize) -> Option<FeedEntry> {
+    let Some(url) = item.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+        eprintln!("Warning: skipping ingest JSON item {index}: missing url");
+        return None;
+    };
     let mut description = item.summary.clone();
     if let Some(tags) = item.tags.as_ref()
         && !tags.is_empty()
@@ -73,7 +88,13 @@ fn ingest_item_to_entry(item: IngestItem, source_label: &str) -> Option<FeedEntr
             None => format!("via {source_url}"),
         });
     }
-    url_to_entry(&item.url, item.title, description, source_label)
+    match url_to_entry(url, item.title, description, source_label) {
+        Some(entry) => Some(entry),
+        None => {
+            eprintln!("Warning: skipping ingest JSON item {index}: invalid url: {url}");
+            None
+        }
+    }
 }
 
 fn url_to_entry(
@@ -141,5 +162,19 @@ mod tests {
         let raw = "\u{feff}[{\"url\":\"https://github.com/acme/tool\"}]";
         let entries = parse_ingest_input(raw, "manual").unwrap();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn json_array_skips_missing_and_invalid_urls() {
+        let raw = r#"[
+            {"title":"no url"},
+            {"url":"not a url"},
+            {"url":"https://github.com/acme/tool","title":"Tool"},
+            {"url":""}
+        ]"#;
+        let entries = parse_ingest_input(raw, "manual").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].repo_url.as_str(), "https://github.com/acme/tool");
+        assert_eq!(entries[0].title, "Tool");
     }
 }

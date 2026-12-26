@@ -92,6 +92,19 @@ impl KnowledgeBase for SqliteKnowledgeBase {
             Ok(results)
         }
     }
+
+    fn persist_candidate(
+        &self,
+        candidate: &RepoCandidate,
+    ) -> impl Future<Output = Result<(), KbError>> + Send {
+        let inner = Arc::clone(&self.0);
+        let candidate = candidate.clone();
+        async move {
+            task::spawn_blocking(move || inner.persist_candidate(&candidate))
+                .await
+                .map_err(|e| KbError::Sqlite(format!("spawn_blocking panicked: {e}")))?
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
