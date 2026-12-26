@@ -21,6 +21,8 @@ fn parse_scan_defaults() {
             only_new,
             top,
             min_score,
+            max_per_source,
+            max_per_repo,
             format,
             stdout,
         } => {
@@ -32,6 +34,8 @@ fn parse_scan_defaults() {
             assert!(!only_new);
             assert!(top.is_none());
             assert!(min_score.is_none());
+            assert!(max_per_source.is_none());
+            assert!(max_per_repo.is_none());
             assert!(format.is_none());
             assert!(!stdout);
         }
@@ -325,6 +329,10 @@ fn parse_scan_bot_flags() {
         "5",
         "--min-score",
         "0.4",
+        "--max-per-source",
+        "2",
+        "--max-per-repo",
+        "1",
         "--format",
         "json",
         "--stdout",
@@ -335,6 +343,8 @@ fn parse_scan_bot_flags() {
             only_new,
             top,
             min_score,
+            max_per_source,
+            max_per_repo,
             format,
             stdout,
             ..
@@ -342,6 +352,8 @@ fn parse_scan_bot_flags() {
             assert!(only_new);
             assert_eq!(top, Some(5));
             assert_eq!(min_score, Some(0.4));
+            assert_eq!(max_per_source, Some(2));
+            assert_eq!(max_per_repo, Some(1));
             assert_eq!(format.map(repo_radar::cli::CliFormat::as_str), Some("json"));
             assert!(stdout);
         }
@@ -401,4 +413,53 @@ fn parse_ingest_and_feedback() {
         }
         other => panic!("expected Feedback, got {other:?}"),
     }
+}
+
+#[test]
+fn parse_ingest_diversity_flags() {
+    let ingest = Cli::try_parse_from([
+        "repo-radar",
+        "ingest",
+        "--source",
+        "x-social",
+        "--max-per-source",
+        "2",
+        "--max-per-repo",
+        "1",
+    ])
+    .unwrap();
+    match ingest.command {
+        repo_radar::cli::Command::Ingest {
+            max_per_source,
+            max_per_repo,
+            ..
+        } => {
+            assert_eq!(max_per_source, Some(2));
+            assert_eq!(max_per_repo, Some(1));
+        }
+        other => panic!("expected Ingest, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_rejects_zero_diversity_caps() {
+    assert!(
+        Cli::try_parse_from(["repo-radar", "scan", "--max-per-source", "0"]).is_err(),
+        "--max-per-source 0 must be rejected"
+    );
+    assert!(
+        Cli::try_parse_from(["repo-radar", "scan", "--max-per-repo", "0"]).is_err(),
+        "--max-per-repo 0 must be rejected"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "repo-radar",
+            "ingest",
+            "--source",
+            "x",
+            "--max-per-source",
+            "0"
+        ])
+        .is_err()
+    );
 }

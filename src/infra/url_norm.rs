@@ -62,7 +62,85 @@ pub fn normalize_repo_url(raw: &str) -> Option<String> {
     Some(normalize_parsed_url(&url))
 }
 
+/// GitHub release tag from `/owner/repo/releases/tag/<tag>`.
+///
+/// Extra path segments after the tag are kept so encoded or nested tags stay distinct.
+#[must_use]
+pub fn github_release_tag(url: &Url) -> Option<String> {
+    let host = url.host_str().map(canonical_host)?;
+    if host != "github.com" {
+        return None;
+    }
+    let segments: Vec<&str> = url
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        [owner, repo, releases, tag_kw, tag, rest @ ..]
+            if !owner.is_empty()
+                && !repo.is_empty()
+                && releases.eq_ignore_ascii_case("releases")
+                && tag_kw.eq_ignore_ascii_case("tag")
+                && !tag.is_empty() =>
+        {
+            let mut value = (*tag).to_string();
+            for extra in rest {
+                value.push('/');
+                value.push_str(extra);
+            }
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
+/// Canonical GitHub `https://github.com/owner/repo` identity, if the URL is a GitHub repo URL.
+#[must_use]
+pub fn github_base_repo_url(url: &Url) -> Option<String> {
+    let (owner, repo) = github_owner_repo(url)?;
+    Some(format!(
+        "https://github.com/{}/{}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
+/// Identity used by `--max-per-repo`: GitHub base repo, otherwise the normalized URL.
+#[must_use]
+pub fn base_repo_identity(url: &Url) -> String {
+    github_base_repo_url(url).unwrap_or_else(|| normalize_parsed_url(url))
+}
+
+/// True when `url` is ignored directly, or when it is a GitHub release whose base repo is ignored.
+///
+/// Ignoring a specific release URL suppresses that release only. Ignoring
+/// `https://github.com/owner/repo` suppresses every release of that repository.
+#[must_use]
+pub fn url_matches_ignore(url: &str, is_ignored: impl Fn(&str) -> bool) -> bool {
+    if is_ignored(url) {
+        return true;
+    }
+    let Some(normalized) = normalize_repo_url(url) else {
+        return false;
+    };
+    if normalized != url && is_ignored(&normalized) {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(&normalized) else {
+        return false;
+    };
+    if github_release_tag(&parsed).is_some()
+        && let Some(base) = github_base_repo_url(&parsed)
+    {
+        return is_ignored(&base);
+    }
+    false
+}
+
 /// Normalize an already-parsed URL.
+///
+/// GitHub release URLs keep `/releases/tag/<tag>` so each tag is a distinct
+/// `SeenStore` identity. Other GitHub paths still collapse to `owner/repo`.
 #[must_use]
 pub fn normalize_parsed_url(url: &Url) -> String {
     let host = url.host_str().map(canonical_host);
@@ -70,11 +148,12 @@ pub fn normalize_parsed_url(url: &Url) -> String {
     if host.as_deref() == Some("github.com")
         && let Some((owner, repo)) = github_owner_repo(url)
     {
-        return format!(
-            "https://github.com/{}/{}",
-            owner.to_ascii_lowercase(),
-            repo.to_ascii_lowercase()
-        );
+        let owner = owner.to_ascii_lowercase();
+        let repo = repo.to_ascii_lowercase();
+        if let Some(tag) = github_release_tag(url) {
+            return format!("https://github.com/{owner}/{repo}/releases/tag/{tag}");
+        }
+        return format!("https://github.com/{owner}/{repo}");
     }
 
     if host.as_deref() == Some("huggingface.co")
@@ -227,6 +306,64 @@ mod tests {
             normalize_repo_url("https://github.com/owner/repo/tree/main").as_deref(),
             Some("https://github.com/owner/repo")
         );
+    }
+
+    #[test]
+    fn github_release_urls_preserve_tag_identity() {
+        assert_eq!(
+            normalize_repo_url("https://github.com/Astral-sh/UV/releases/tag/0.13.12").as_deref(),
+            Some("https://github.com/astral-sh/uv/releases/tag/0.13.12")
+        );
+        assert_eq!(
+            normalize_repo_url("https://WWW.GitHub.com/owner/repo/releases/tag/v1.2.3").as_deref(),
+            Some("https://github.com/owner/repo/releases/tag/v1.2.3")
+        );
+        assert_ne!(
+            normalize_repo_url("https://github.com/owner/repo/releases/tag/v1.0.0"),
+            normalize_repo_url("https://github.com/owner/repo/releases/tag/v1.1.0")
+        );
+        assert_eq!(
+            normalize_repo_url("https://github.com/owner/repo/releases").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+    }
+
+    #[test]
+    fn github_release_base_identity_groups_tags() {
+        let first = Url::parse("https://github.com/astral-sh/uv/releases/tag/0.13.12").unwrap();
+        let second = Url::parse("https://github.com/astral-sh/uv/releases/tag/0.13.16").unwrap();
+        assert_eq!(
+            base_repo_identity(&first),
+            "https://github.com/astral-sh/uv"
+        );
+        assert_eq!(base_repo_identity(&first), base_repo_identity(&second));
+        assert_eq!(
+            github_owner_repo(&first),
+            Some(("astral-sh".into(), "uv".into()))
+        );
+    }
+
+    #[test]
+    fn ignoring_base_repo_matches_release_urls() {
+        let ignored = |url: &str| url == "https://github.com/owner/repo";
+        assert!(url_matches_ignore(
+            "https://github.com/owner/repo/releases/tag/v1.1.0",
+            ignored
+        ));
+        assert!(url_matches_ignore("https://github.com/owner/repo", ignored));
+        let ignore_release = |url: &str| url == "https://github.com/owner/repo/releases/tag/v1.0.0";
+        assert!(url_matches_ignore(
+            "https://github.com/owner/repo/releases/tag/v1.0.0",
+            ignore_release
+        ));
+        assert!(!url_matches_ignore(
+            "https://github.com/owner/repo/releases/tag/v1.1.0",
+            ignore_release
+        ));
+        assert!(!url_matches_ignore(
+            "https://github.com/owner/repo",
+            ignore_release
+        ));
     }
 
     #[test]

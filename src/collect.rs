@@ -13,7 +13,7 @@ use crate::domain::own_projects::merge_own_projects;
 use crate::domain::ranking::{BotOutput, RankOptions, bot_output, rank_results};
 use crate::infra::seen::SeenStore;
 use crate::infra::sqlite_kb::SqliteKb;
-use crate::infra::url_norm::{normalize_parsed_url, normalize_repo_url};
+use crate::infra::url_norm::{normalize_parsed_url, normalize_repo_url, url_matches_ignore};
 
 /// CLI flags shared by `scan` and `ingest`.
 #[derive(Debug, Clone, Default)]
@@ -21,6 +21,8 @@ pub struct BotFlags {
     pub only_new: bool,
     pub top: Option<usize>,
     pub min_score: Option<f64>,
+    pub max_per_source: Option<usize>,
+    pub max_per_repo: Option<usize>,
     pub format: Option<String>,
     pub stdout: bool,
 }
@@ -32,6 +34,8 @@ impl BotFlags {
             only_new: self.only_new,
             top: self.top,
             min_score: self.min_score,
+            max_per_source: self.max_per_source,
+            max_per_repo: self.max_per_repo,
         }
     }
 
@@ -42,7 +46,11 @@ impl BotFlags {
 
     #[must_use]
     pub fn ranking_requested(&self) -> bool {
-        self.only_new || self.top.is_some() || self.min_score.is_some()
+        self.only_new
+            || self.top.is_some()
+            || self.min_score.is_some()
+            || self.max_per_source.is_some()
+            || self.max_per_repo.is_some()
     }
 
     /// True when scan/ingest is acting as a bot collector rather than interactive deep analysis.
@@ -202,10 +210,7 @@ pub fn apply_bot_ranking(
             let normalized = normalize_repo_url(url).unwrap_or_else(|| url.to_string());
             seen_norm.contains(&normalized) || seen_before.contains(url)
         },
-        |url| {
-            let normalized = normalize_repo_url(url).unwrap_or_else(|| url.to_string());
-            ignored.contains(&normalized) || ignored.contains(url)
-        },
+        |url| url_matches_ignore(url, |candidate| ignored.contains(candidate)),
     ))
 }
 
@@ -220,8 +225,7 @@ pub fn filter_ignored_results(
         .into_iter()
         .filter(|result| {
             let raw = result.analysis.candidate.entry.repo_url.as_str();
-            let normalized = normalize_parsed_url(&result.analysis.candidate.entry.repo_url);
-            !ignored.contains(raw) && !ignored.contains(&normalized)
+            !url_matches_ignore(raw, |candidate| ignored.contains(candidate))
         })
         .collect())
 }
@@ -432,6 +436,7 @@ mod tests {
             top: Some(5),
             min_score: Some(0.05),
             format: Some("json".into()),
+            ..BotFlags::default()
         };
         let adjusted = collector_analyzer_config(defaults.clone(), &bot, false);
         assert_eq!(adjusted.deep_analysis_top_n, 0);

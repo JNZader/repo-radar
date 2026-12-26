@@ -21,6 +21,17 @@ impl CliFormat {
     }
 }
 
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let value = raw
+        .parse::<usize>()
+        .map_err(|_| format!("`{raw}` is not a valid positive integer"))?;
+    if value == 0 {
+        Err("value must be greater than 0".into())
+    } else {
+        Ok(value)
+    }
+}
+
 /// Feed-driven GitHub repo discovery engine.
 #[derive(Parser, Debug)]
 #[command(name = "repo-radar", version, about)]
@@ -74,6 +85,14 @@ pub enum Command {
         #[arg(long)]
         min_score: Option<f64>,
 
+        /// Allow at most N ranked items from the same source.
+        #[arg(long, value_parser = parse_positive_usize)]
+        max_per_source: Option<usize>,
+
+        /// Allow at most N ranked items that share the same base repository.
+        #[arg(long, value_parser = parse_positive_usize)]
+        max_per_repo: Option<usize>,
+
         /// Output format for ranked results (`json`, `markdown`, `console`).
         #[arg(long, value_enum)]
         format: Option<CliFormat>,
@@ -108,6 +127,14 @@ pub enum Command {
         /// Drop items below this relevance score threshold.
         #[arg(long)]
         min_score: Option<f64>,
+
+        /// Allow at most N ranked items from the same source.
+        #[arg(long, value_parser = parse_positive_usize)]
+        max_per_source: Option<usize>,
+
+        /// Allow at most N ranked items that share the same base repository.
+        #[arg(long, value_parser = parse_positive_usize)]
+        max_per_repo: Option<usize>,
 
         /// Output format for ranked results (`json`, `markdown`, `console`).
         #[arg(long, value_enum)]

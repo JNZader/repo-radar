@@ -147,6 +147,20 @@ mod tests {
     }
 
     #[test]
+    fn preserves_github_release_tag_urls() {
+        let entries = parse_ingest_input(
+            "https://github.com/Astral-sh/uv/releases/tag/0.13.12\n",
+            "github-releases",
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].repo_url.as_str(),
+            "https://github.com/astral-sh/uv/releases/tag/0.13.12"
+        );
+    }
+
+    #[test]
     fn invalid_json_returns_error() {
         let err = parse_ingest_input("[{bad", "x").unwrap_err();
         assert!(err.to_string().contains("ingest JSON"));

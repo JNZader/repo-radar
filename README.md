@@ -70,12 +70,14 @@ Flags:
 - `--stage <STAGE>` / `--backfill` — accepted by the parser but **not yet implemented**; they are currently no-ops.
 - `--only-new` — keep unseen items and drop URLs dismissed with `feedback --ignore`.
 - `--top <N>` — return at most the top `N` scored items.
+- `--max-per-source <N>` — keep at most `N` ranked items from the same source (`N` ≥ 1). Applied in score order before `--top`.
+- `--max-per-repo <N>` — keep at most `N` ranked items that share the same base repository (`N` ≥ 1), so several release tags of one repo cannot fill `--top`. Applied in score order before `--top`.
 - `--min-score <f64>` — drop items below this relevance score.
 - `--format <json|markdown|console>` — format used when printing ranked output.
 - `--stdout` — print the filtered, ranked payload to stdout. Logs and progress go to stderr so `--format json --stdout` stays machine-readable. An empty delta still emits valid JSON with `"items": []` and exit code 0.
 
 ```sh
-repo-radar scan --only-new --top 10 --min-score 0.3 --format json --stdout
+repo-radar scan --only-new --top 10 --max-per-source 2 --max-per-repo 1 --min-score 0.3 --format json --stdout
 ```
 
 ### `ingest`
@@ -87,11 +89,11 @@ repo-radar ingest --source x-social --input urls.txt --format json --stdout
 printf 'https://github.com/owner/repo\n' | repo-radar ingest --source x-social --input - --only-new --stdout
 ```
 
-`--input` accepts newline-delimited URLs or a JSON array of `{ url, title?, summary?, source_url?, tags? }`. The same `--only-new`, `--top`, `--min-score`, `--format`, and `--stdout` flags as `scan` apply.
+`--input` accepts newline-delimited URLs or a JSON array of `{ url, title?, summary?, source_url?, tags? }`. The same `--only-new`, `--top`, `--max-per-source`, `--max-per-repo`, `--min-score`, `--format`, and `--stdout` flags as `scan` apply.
 
 ### `feedback`
 
-Persist a usefulness verdict in the SQLite KB. `--ignore` suppresses the URL from later `--only-new` / ranked output. Topic and source weights move gently after each verdict and stay inside `[0.5, 1.5]`.
+Persist a usefulness verdict in the SQLite KB. `--ignore` suppresses the URL from later `--only-new` / ranked output. Ignoring `https://github.com/owner/repo` also suppresses that repository's release URLs; ignoring a specific `/releases/tag/<tag>` URL suppresses that release only. GitHub release URLs stay distinct in `seen.json`, so a later tag of the same repo can still appear as new. Topic and source weights move gently after each verdict and stay inside `[0.5, 1.5]`.
 
 ```sh
 repo-radar feedback https://github.com/owner/repo --useful --note "good match"

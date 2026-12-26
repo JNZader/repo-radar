@@ -70,6 +70,8 @@ Flags:
 - `--stage <STAGE>` / `--backfill` — aceptados por el parser pero **todavía no implementados**; por ahora son no-ops.
 - `--only-new` — conserva ítems no vistos y descarta URLs marcadas con `feedback --ignore`.
 - `--top <N>` — devuelve como máximo los `N` ítems mejor puntuados.
+- `--max-per-source <N>` — conserva como máximo `N` ítems del ranking de la misma fuente (`N` ≥ 1). Se aplica en orden de puntuación antes de `--top`.
+- `--max-per-repo <N>` — conserva como máximo `N` ítems del ranking que compartan el mismo repositorio base (`N` ≥ 1), para que varios tags de release de un mismo repo no llenen `--top`. Se aplica en orden de puntuación antes de `--top`.
 - `--min-score <f64>` — descarta ítems por debajo de este umbral de relevancia.
 - `--format <json|markdown|console>` — formato usado al imprimir el ranking.
 - `--stdout` — imprime el ranking filtrado en stdout. Los logs van a stderr para que `--format json --stdout` sea JSON válido. Un delta vacío sigue emitiendo JSON con `"items": []` y código de salida 0.
@@ -82,9 +84,11 @@ Pasa URLs descubiertas fuera de los feeds (por ejemplo enlaces de GitHub recogid
 repo-radar ingest --source x-social --input urls.txt --format json --stdout
 ```
 
+`--input` acepta URLs delimitadas por saltos de línea o un array JSON. Aplican los mismos flags `--only-new`, `--top`, `--max-per-source`, `--max-per-repo`, `--min-score`, `--format` y `--stdout` que en `scan`.
+
 ### `feedback`
 
-Guarda un veredicto en la KB SQLite. `--ignore` suprime la URL en salidas posteriores. Los pesos de tema y fuente se ajustan de forma acotada en `[0.5, 1.5]`.
+Guarda un veredicto en la KB SQLite. `--ignore` suprime la URL en salidas posteriores. Ignorar `https://github.com/owner/repo` también suprime las URLs de release de ese repositorio; ignorar una URL concreta `/releases/tag/<tag>` suprime solo ese release. Las URLs de release de GitHub se distinguen en `seen.json`, así que un tag posterior del mismo repo puede seguir apareciendo como nuevo. Los pesos de tema y fuente se ajustan de forma acotada en `[0.5, 1.5]`.
 
 ```sh
 repo-radar feedback https://github.com/owner/repo --useful
