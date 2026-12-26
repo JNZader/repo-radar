@@ -27,6 +27,28 @@ pub struct AppConfig {
     /// Knowledge base accumulator settings. Opt-in via `--accumulate` CLI flag.
     #[serde(default)]
     pub kb: KbConfig,
+    /// Manually declared own projects (private, GitLab-hosted, or local) that
+    /// participate in cross-reference and relevance scoring.
+    #[serde(default)]
+    pub own_projects: Vec<OwnProjectConfig>,
+}
+
+/// A manually declared project used for cross-reference when the GitHub API
+/// cannot see it (private repos, GitLab, local checkouts).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OwnProjectConfig {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional score boost/dampen. Defaults to `1.0` when omitted.
+    #[serde(default)]
+    pub weight: Option<f64>,
 }
 
 const VALID_FORMATS: &[&str] = &["markdown", "json", "console"];
@@ -68,14 +90,21 @@ impl AppConfig {
                         ));
                     }
                 }
-                SourceConfig::HackerNews { limit } => {
+                SourceConfig::HackerNews { limit, kind } => {
                     if *limit == 0 {
                         errors.push(format!("sources[{i}] hackernews limit must be > 0"));
+                    }
+                    if !["show", "top", "new", "best"].contains(&kind.as_str()) {
+                        errors.push(format!(
+                            "sources[{i}].kind '{kind}' is not valid (expected: show, top, new, best)"
+                        ));
                     }
                 }
                 SourceConfig::Reddit { subreddits, limit } => {
                     if subreddits.is_empty() {
-                        errors.push(format!("sources[{i}] reddit must have at least one subreddit"));
+                        errors.push(format!(
+                            "sources[{i}] reddit must have at least one subreddit"
+                        ));
                     }
                     if *limit == 0 {
                         errors.push(format!("sources[{i}] reddit limit must be > 0"));
@@ -86,6 +115,67 @@ impl AppConfig {
                         errors.push(format!("sources[{i}] github_skills limit must be > 0"));
                     }
                 }
+                SourceConfig::HuggingFace { limit, kinds } => {
+                    if *limit == 0 {
+                        errors.push(format!("sources[{i}] huggingface limit must be > 0"));
+                    }
+                    if *limit > 100 {
+                        errors.push(format!(
+                            "sources[{i}] huggingface limit {limit} exceeds maximum of 100"
+                        ));
+                    }
+                    const VALID_HF: &[&str] = &["models", "datasets", "spaces", "papers"];
+                    for kind in kinds {
+                        if !VALID_HF.contains(&kind.as_str()) {
+                            errors.push(format!(
+                                "sources[{i}] huggingface kind '{kind}' is not valid (expected: models, datasets, spaces, papers)"
+                            ));
+                        }
+                    }
+                }
+                SourceConfig::GitHubReleases { repos, limit } => {
+                    if repos.is_empty() {
+                        errors.push(format!(
+                            "sources[{i}] github_releases must list at least one owner/repo"
+                        ));
+                    }
+                    if *limit == 0 {
+                        errors.push(format!("sources[{i}] github_releases limit must be > 0"));
+                    }
+                    for repo in repos {
+                        let parts: Vec<&str> = repo.split('/').collect();
+                        let valid = parts.len() == 2
+                            && parts.iter().all(|p| {
+                                !p.is_empty()
+                                    && p.chars().all(|c| {
+                                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+                                    })
+                            });
+                        if !valid {
+                            errors.push(format!(
+                                "sources[{i}] github_releases repo '{repo}' must be owner/repo"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, project) in self.own_projects.iter().enumerate() {
+            if project.name.trim().is_empty() {
+                errors.push(format!("own_projects[{i}].name must not be empty"));
+            }
+            if let Some(weight) = project.weight
+                && (!(0.0..=3.0).contains(&weight) || !weight.is_finite())
+            {
+                errors.push(format!(
+                    "own_projects[{i}].weight {weight} is out of range (expected 0.0..=3.0)"
+                ));
+            }
+            if let Some(ref url) = project.url
+                && url::Url::parse(url).is_err()
+            {
+                errors.push(format!("own_projects[{i}] has invalid URL: {url}"));
             }
         }
 
@@ -148,10 +238,7 @@ impl AppConfig {
                 "ghp_xxxx",
                 "replace-me",
             ];
-            if PLACEHOLDERS
-                .iter()
-                .any(|p| trimmed.eq_ignore_ascii_case(p))
-            {
+            if PLACEHOLDERS.iter().any(|p| trimmed.eq_ignore_ascii_case(p)) {
                 tracing::warn!(
                     "general.github_token looks like a placeholder ('{}') — \
                      API calls will likely fail",
@@ -225,12 +312,16 @@ pub enum SourceConfig {
         #[serde(default = "default_trending_since")]
         since: String,
     },
-    /// HackerNews "Show HN" stories with GitHub links.
+    /// HackerNews stories with GitHub links. Defaults to Show HN.
+    /// `kind` may be `show` (default), `top`, `new`, or `best`.
     #[serde(rename = "hackernews")]
     HackerNews {
         /// Maximum number of stories to fetch (default: 30).
         #[serde(default = "default_hn_limit")]
         limit: usize,
+        /// Story list: `show` (launches), `top`, `new`, or `best`.
+        #[serde(default = "default_hn_kind")]
+        kind: String,
     },
     /// Reddit subreddit posts with GitHub links.
     #[serde(rename = "reddit")]
@@ -245,6 +336,22 @@ pub enum SourceConfig {
     GitHubSkills {
         /// Maximum number of skill repos to fetch (default: 30).
         #[serde(default = "default_skills_limit")]
+        limit: usize,
+    },
+    /// Hugging Face trending models, datasets, Spaces, and Daily Papers.
+    #[serde(rename = "huggingface")]
+    HuggingFace {
+        #[serde(default = "default_hf_limit")]
+        limit: usize,
+        /// Subset of `models`, `datasets`, `spaces`, `papers`. Empty = all.
+        #[serde(default)]
+        kinds: Vec<String>,
+    },
+    /// GitHub release Atom feeds (`https://github.com/{owner}/{repo}/releases.atom`).
+    #[serde(rename = "github_releases")]
+    GitHubReleases {
+        repos: Vec<String>,
+        #[serde(default = "default_releases_limit")]
         limit: usize,
     },
 }
@@ -263,6 +370,18 @@ const fn default_hn_limit() -> usize {
 
 const fn default_reddit_limit() -> usize {
     25
+}
+
+fn default_hn_kind() -> String {
+    "show".into()
+}
+
+const fn default_hf_limit() -> usize {
+    20
+}
+
+const fn default_releases_limit() -> usize {
+    10
 }
 
 /// Filtering criteria for discovered repos.
@@ -552,13 +671,14 @@ pub fn load_config(path: Option<&Path>) -> Result<AppConfig, PipelineError> {
         if let Ok(output) = std::process::Command::new("gh")
             .args(["auth", "token"])
             .output()
-            && output.status.success() {
-                let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !token.is_empty() {
-                    tracing::debug!("GitHub token resolved from gh CLI");
-                    config.general.github_token = Some(token);
-                }
+            && output.status.success()
+        {
+            let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !token.is_empty() {
+                tracing::debug!("GitHub token resolved from gh CLI");
+                config.general.github_token = Some(token);
             }
+        }
     }
     if let Ok(key) = std::env::var("REPO_RADAR_LLM_API_KEY") {
         config.analyzer.llm_api_key = Some(key);
@@ -570,13 +690,14 @@ pub fn load_config(path: Option<&Path>) -> Result<AppConfig, PipelineError> {
         if let Ok(output) = std::process::Command::new("gh")
             .args(["api", "user", "--jq", ".login"])
             .output()
-            && output.status.success() {
-                let username = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !username.is_empty() {
-                    tracing::debug!("GitHub username resolved from gh CLI: {username}");
-                    config.crossref.github_username = Some(username);
-                }
+            && output.status.success()
+        {
+            let username = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !username.is_empty() {
+                tracing::debug!("GitHub username resolved from gh CLI: {username}");
+                config.crossref.github_username = Some(username);
             }
+        }
     }
     if let Ok(dashboard_token) = std::env::var("REPO_RADAR_DASHBOARD_TOKEN") {
         config.general.dashboard_token = Some(dashboard_token);
@@ -638,6 +759,26 @@ timeout_secs = 60
 [crossref]
 own_repos = []          # paths to repoforge JSON exports
 # GitHub username loaded from REPO_RADAR_GITHUB_USERNAME env var
+
+# Manual own projects (private repos, GitLab, local checkouts).
+# These merge with public GitHub repos discovered via the API.
+# [[own_projects]]
+# name = "biogas-platform"
+# description = "Biogas monitoring platform hosted on GitLab"
+# topics = ["iot", "biogas", "python"]
+# languages = ["Python"]
+# url = "https://gitlab.com/example/biogas-platform"
+# weight = 1.2
+
+# [[sources]]
+# type = "huggingface"
+# kinds = ["models", "datasets", "spaces", "papers"]
+# limit = 20
+
+# [[sources]]
+# type = "github_releases"
+# repos = ["rust-lang/rust"]
+# limit = 10
 
 # Reporter output
 [reporter]
@@ -804,7 +945,10 @@ min_stars = 50
         let config = load_config(Some(&path)).unwrap();
         unsafe { std::env::remove_var("REPO_RADAR_GITHUB_TOKEN") };
 
-        assert_eq!(config.general.github_token.as_deref(), Some("test-token-123"));
+        assert_eq!(
+            config.general.github_token.as_deref(),
+            Some("test-token-123")
+        );
     }
 
     #[test]
@@ -834,10 +978,7 @@ min_stars = 50
         let config = load_config(Some(&path)).unwrap();
         unsafe { std::env::remove_var("REPO_RADAR_GITHUB_USERNAME") };
 
-        assert_eq!(
-            config.crossref.github_username.as_deref(),
-            Some("octocat"),
-        );
+        assert_eq!(config.crossref.github_username.as_deref(), Some("octocat"),);
     }
 
     #[test]
@@ -990,7 +1131,10 @@ min_stars = 5
         for format in &["markdown", "json", "console"] {
             let mut config = AppConfig::default();
             config.reporter.format = (*format).to_string();
-            assert!(config.validate().is_ok(), "format '{format}' should be valid");
+            assert!(
+                config.validate().is_ok(),
+                "format '{format}' should be valid"
+            );
         }
     }
 
@@ -1006,7 +1150,10 @@ min_stars = 5
         let mut config = AppConfig::default();
         config.general.github_token = Some("".into());
         let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("github_token is set but empty"), "error was: {err}");
+        assert!(
+            err.contains("github_token is set but empty"),
+            "error was: {err}"
+        );
     }
 
     #[test]
@@ -1059,9 +1206,15 @@ min_stars = 5
         // Token/username may be resolved from `gh auth token` fallback — that's fine.
         // What matters is that the *env var secret values* are NOT present.
         let reloaded = load_config(Some(&dst_path)).unwrap();
-        assert_ne!(reloaded.general.github_token.as_deref(), Some("secret-token"));
+        assert_ne!(
+            reloaded.general.github_token.as_deref(),
+            Some("secret-token")
+        );
         assert!(reloaded.analyzer.llm_api_key.is_none());
-        assert_ne!(reloaded.crossref.github_username.as_deref(), Some("secret-user"));
+        assert_ne!(
+            reloaded.crossref.github_username.as_deref(),
+            Some("secret-user")
+        );
 
         // Also verify the raw TOML doesn't contain the secrets
         let raw = std::fs::read_to_string(&dst_path).unwrap();
@@ -1135,8 +1288,9 @@ limit = 50
 "#;
         let config: AppConfig = toml::from_str(toml_str).unwrap();
         match &config.sources[0] {
-            SourceConfig::HackerNews { limit } => {
+            SourceConfig::HackerNews { limit, kind } => {
                 assert_eq!(*limit, 50);
+                assert_eq!(kind, "show");
             }
             other => panic!("expected HackerNews, got {other:?}"),
         }
@@ -1150,8 +1304,9 @@ type = "hackernews"
 "#;
         let config: AppConfig = toml::from_str(toml_str).unwrap();
         match &config.sources[0] {
-            SourceConfig::HackerNews { limit } => {
+            SourceConfig::HackerNews { limit, kind } => {
                 assert_eq!(*limit, 30);
+                assert_eq!(kind, "show");
             }
             other => panic!("expected HackerNews, got {other:?}"),
         }
@@ -1195,8 +1350,14 @@ subreddits = ["rust"]
         let config: AppConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.sources.len(), 4);
         assert!(matches!(&config.sources[0], SourceConfig::Rss { .. }));
-        assert!(matches!(&config.sources[1], SourceConfig::GitHubTrending { .. }));
-        assert!(matches!(&config.sources[2], SourceConfig::HackerNews { .. }));
+        assert!(matches!(
+            &config.sources[1],
+            SourceConfig::GitHubTrending { .. }
+        ));
+        assert!(matches!(
+            &config.sources[2],
+            SourceConfig::HackerNews { .. }
+        ));
         assert!(matches!(&config.sources[3], SourceConfig::Reddit { .. }));
     }
 
@@ -1240,7 +1401,10 @@ type = "github_trending"
     #[test]
     fn validate_rejects_zero_hn_limit() {
         let mut config = AppConfig::default();
-        config.sources.push(SourceConfig::HackerNews { limit: 0 });
+        config.sources.push(SourceConfig::HackerNews {
+            limit: 0,
+            kind: "show".into(),
+        });
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("limit must be > 0"), "error was: {err}");
     }
@@ -1278,11 +1442,61 @@ type = "github_trending"
             language: Some("rust".into()),
             since: "daily".into(),
         });
-        config.sources.push(SourceConfig::HackerNews { limit: 30 });
+        config.sources.push(SourceConfig::HackerNews {
+            limit: 30,
+            kind: "show".into(),
+        });
         config.sources.push(SourceConfig::Reddit {
             subreddits: vec!["rust".into()],
             limit: 25,
         });
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn own_projects_and_huggingface_parse() {
+        let toml_str = r#"
+[[own_projects]]
+name = "biogas-platform"
+description = "GitLab project"
+topics = ["iot"]
+languages = ["Python"]
+url = "https://gitlab.com/example/biogas-platform"
+weight = 1.2
+
+[[sources]]
+type = "huggingface"
+kinds = ["models", "papers"]
+limit = 10
+
+[[sources]]
+type = "github_releases"
+repos = ["rust-lang/rust"]
+limit = 5
+
+[[sources]]
+type = "hackernews"
+kind = "top"
+limit = 15
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.own_projects.len(), 1);
+        assert_eq!(config.own_projects[0].name, "biogas-platform");
+        assert_eq!(config.own_projects[0].weight, Some(1.2));
+        assert!(config.validate().is_ok());
+        match &config.sources[0] {
+            SourceConfig::HuggingFace { limit, kinds } => {
+                assert_eq!(*limit, 10);
+                assert_eq!(kinds, &["models", "papers"]);
+            }
+            other => panic!("expected HuggingFace, got {other:?}"),
+        }
+        match &config.sources[2] {
+            SourceConfig::HackerNews { kind, limit } => {
+                assert_eq!(kind, "top");
+                assert_eq!(*limit, 15);
+            }
+            other => panic!("expected HackerNews, got {other:?}"),
+        }
     }
 }

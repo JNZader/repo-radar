@@ -49,7 +49,7 @@ repo-radar scan
 
 ## CLI Commands
 
-Available subcommands: `scan`, `report`, `ideas`, `diff`, `compare`, `serve`, `config`.
+Available subcommands: `scan`, `ingest`, `feedback`, `report`, `ideas`, `diff`, `compare`, `serve`, `config`.
 
 ### `scan`
 
@@ -68,6 +68,35 @@ Flags:
 - `--accumulate` — after filtering, run the knowledge-base pipeline and persist candidates to the SQLite KB.
 - `--kb-path <PATH>` — override the KB SQLite path (config key `kb.db_path`).
 - `--stage <STAGE>` / `--backfill` — accepted by the parser but **not yet implemented**; they are currently no-ops.
+- `--only-new` — keep unseen items and drop URLs dismissed with `feedback --ignore`.
+- `--top <N>` — return at most the top `N` scored items.
+- `--min-score <f64>` — drop items below this relevance score.
+- `--format <json|markdown|console>` — format used when printing ranked output.
+- `--stdout` — print the filtered, ranked payload to stdout. Logs and progress go to stderr so `--format json --stdout` stays machine-readable. An empty delta still emits valid JSON with `"items": []` and exit code 0.
+
+```sh
+repo-radar scan --only-new --top 10 --min-score 0.3 --format json --stdout
+```
+
+### `ingest`
+
+Run externally discovered URLs (for example GitHub links collected from social posts) through the same pipeline: seen-store dedup, metadata enrichment, categorization, cross-reference, scoring, and SQLite KB persistence.
+
+```sh
+repo-radar ingest --source x-social --input urls.txt --format json --stdout
+printf 'https://github.com/owner/repo\n' | repo-radar ingest --source x-social --input - --only-new --stdout
+```
+
+`--input` accepts newline-delimited URLs or a JSON array of `{ url, title?, summary?, source_url?, tags? }`. The same `--only-new`, `--top`, `--min-score`, `--format`, and `--stdout` flags as `scan` apply.
+
+### `feedback`
+
+Persist a usefulness verdict in the SQLite KB. `--ignore` suppresses the URL from later `--only-new` / ranked output. Topic and source weights move gently after each verdict and stay inside `[0.5, 1.5]`.
+
+```sh
+repo-radar feedback https://github.com/owner/repo --useful --note "good match"
+repo-radar feedback https://github.com/owner/noisy --ignore
+```
 
 ### `report`
 
@@ -218,6 +247,27 @@ limit = 25
 [[sources]]
 type = "github_skills"
 limit = 30
+
+[[sources]]
+type = "huggingface"
+kinds = ["models", "datasets", "spaces", "papers"]
+limit = 20
+
+[[sources]]
+type = "github_releases"
+repos = ["rust-lang/rust"]
+limit = 10
+
+# Manual own projects (private, GitLab-hosted, or local). Merged with public
+# GitHub repos discovered via the API; config entries can override metadata
+# and boost `weight`.
+[[own_projects]]
+name = "biogas-platform"
+description = "Biogas monitoring platform hosted on GitLab"
+topics = ["iot", "biogas"]
+languages = ["Python"]
+url = "https://gitlab.com/example/biogas-platform"
+weight = 1.2
 ```
 
 ### Configuration notes
@@ -259,6 +309,9 @@ By default the server binds to `127.0.0.1:3000`. Use `repo-radar serve --host 0.
 | HackerNews | Stories with GitHub links | `type = "hackernews"` |
 | Reddit | Posts from configured subreddits containing GitHub links | `type = "reddit"` |
 | GitHub Skills | Repositories containing `SKILL.md` files | `type = "github_skills"` |
+| Hugging Face | Trending models, datasets, Spaces, and Daily Papers via public HTTP APIs | `type = "huggingface"` |
+| GitHub Releases | Release Atom feeds for configured `owner/repo` values | `type = "github_releases"` |
+| Hacker News | Show HN launches by default; `kind` can be `show`, `top`, `new`, or `best` | `type = "hackernews"` |
 
 Multiple sources are fanned out concurrently and merged; a single configured source is used directly, and no sources falls back to a no-op.
 

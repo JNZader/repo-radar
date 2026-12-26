@@ -18,12 +18,22 @@ fn parse_scan_defaults() {
             backfill,
             accumulate,
             kb_path,
+            only_new,
+            top,
+            min_score,
+            format,
+            stdout,
         } => {
             assert!(!dry_run);
             assert!(stage.is_none());
             assert!(!backfill);
             assert!(!accumulate);
             assert!(kb_path.is_none());
+            assert!(!only_new);
+            assert!(top.is_none());
+            assert!(min_score.is_none());
+            assert!(format.is_none());
+            assert!(!stdout);
         }
         other => panic!("expected Scan, got {other:?}"),
     }
@@ -105,8 +115,7 @@ fn parse_report_json_format() {
 
 #[test]
 fn parse_report_output_dir() {
-    let cli =
-        Cli::try_parse_from(["repo-radar", "report", "--output", "/tmp/reports"]).unwrap();
+    let cli = Cli::try_parse_from(["repo-radar", "report", "--output", "/tmp/reports"]).unwrap();
     match cli.command {
         repo_radar::cli::Command::Report { output, .. } => {
             assert_eq!(
@@ -120,8 +129,7 @@ fn parse_report_output_dir() {
 
 #[test]
 fn parse_global_config_flag() {
-    let cli =
-        Cli::try_parse_from(["repo-radar", "--config", "/tmp/my.toml", "scan"]).unwrap();
+    let cli = Cli::try_parse_from(["repo-radar", "--config", "/tmp/my.toml", "scan"]).unwrap();
     assert_eq!(
         cli.config.as_deref(),
         Some(std::path::Path::new("/tmp/my.toml"))
@@ -160,15 +168,8 @@ fn parse_serve_custom_port() {
 
 #[test]
 fn parse_serve_custom_host_and_port() {
-    let cli = Cli::try_parse_from([
-        "repo-radar",
-        "serve",
-        "--port",
-        "8080",
-        "--host",
-        "0.0.0.0",
-    ])
-    .unwrap();
+    let cli = Cli::try_parse_from(["repo-radar", "serve", "--port", "8080", "--host", "0.0.0.0"])
+        .unwrap();
     match cli.command {
         repo_radar::cli::Command::Serve { port, host } => {
             assert_eq!(port, 8080);
@@ -202,7 +203,9 @@ fn cli_help_flag_exits_successfully() {
         .assert()
         .success()
         .stdout(predicate::str::contains("repo-radar"))
-        .stdout(predicate::str::contains("Feed-driven GitHub repo discovery engine"));
+        .stdout(predicate::str::contains(
+            "Feed-driven GitHub repo discovery engine",
+        ));
 }
 
 #[test]
@@ -247,12 +250,7 @@ fn cli_config_init_respects_config_flag() {
 
     Command::cargo_bin("repo-radar")
         .unwrap()
-        .args([
-            "--config",
-            config_file.to_str().unwrap(),
-            "config",
-            "init",
-        ])
+        .args(["--config", config_file.to_str().unwrap(), "config", "init"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Created default config"));
@@ -269,24 +267,14 @@ fn cli_config_show_outputs_toml() {
     // First, create a config at the custom path.
     Command::cargo_bin("repo-radar")
         .unwrap()
-        .args([
-            "--config",
-            config_file.to_str().unwrap(),
-            "config",
-            "init",
-        ])
+        .args(["--config", config_file.to_str().unwrap(), "config", "init"])
         .assert()
         .success();
 
     // Now show it using --config.
     Command::cargo_bin("repo-radar")
         .unwrap()
-        .args([
-            "--config",
-            config_file.to_str().unwrap(),
-            "config",
-            "show",
-        ])
+        .args(["--config", config_file.to_str().unwrap(), "config", "show"])
         .assert()
         .success()
         .stdout(predicate::str::contains("[reporter]"));
@@ -325,4 +313,92 @@ fn cli_scan_without_config_shows_welcome() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Welcome to repo-radar"));
+}
+
+#[test]
+fn parse_scan_bot_flags() {
+    let cli = Cli::try_parse_from([
+        "repo-radar",
+        "scan",
+        "--only-new",
+        "--top",
+        "5",
+        "--min-score",
+        "0.4",
+        "--format",
+        "json",
+        "--stdout",
+    ])
+    .unwrap();
+    match cli.command {
+        repo_radar::cli::Command::Scan {
+            only_new,
+            top,
+            min_score,
+            format,
+            stdout,
+            ..
+        } => {
+            assert!(only_new);
+            assert_eq!(top, Some(5));
+            assert_eq!(min_score, Some(0.4));
+            assert_eq!(format.map(repo_radar::cli::CliFormat::as_str), Some("json"));
+            assert!(stdout);
+        }
+        other => panic!("expected Scan, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_ingest_and_feedback() {
+    let ingest = Cli::try_parse_from([
+        "repo-radar",
+        "ingest",
+        "--source",
+        "x-social",
+        "--input",
+        "-",
+        "--format",
+        "json",
+        "--stdout",
+    ])
+    .unwrap();
+    match ingest.command {
+        repo_radar::cli::Command::Ingest {
+            source,
+            input,
+            stdout,
+            ..
+        } => {
+            assert_eq!(source, "x-social");
+            assert_eq!(input, "-");
+            assert!(stdout);
+        }
+        other => panic!("expected Ingest, got {other:?}"),
+    }
+
+    let feedback = Cli::try_parse_from([
+        "repo-radar",
+        "feedback",
+        "https://github.com/owner/repo",
+        "--ignore",
+        "--note",
+        "noise",
+    ])
+    .unwrap();
+    match feedback.command {
+        repo_radar::cli::Command::Feedback {
+            url,
+            ignore,
+            useful,
+            note,
+            ..
+        } => {
+            assert_eq!(url, "https://github.com/owner/repo");
+            assert!(ignore);
+            assert!(!useful);
+            assert_eq!(note.as_deref(), Some("noise"));
+        }
+        other => panic!("expected Feedback, got {other:?}"),
+    }
 }

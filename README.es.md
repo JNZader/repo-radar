@@ -49,7 +49,7 @@ repo-radar scan
 
 ## Comandos de la CLI
 
-Subcomandos disponibles: `scan`, `report`, `ideas`, `diff`, `compare`, `serve`, `config`.
+Subcomandos disponibles: `scan`, `ingest`, `feedback`, `report`, `ideas`, `diff`, `compare`, `serve`, `config`.
 
 ### `scan`
 
@@ -68,6 +68,28 @@ Flags:
 - `--accumulate` — después del filtrado, corre el pipeline de knowledge base y persiste los candidatos en la KB SQLite.
 - `--kb-path <PATH>` — sobrescribe la ruta SQLite de la KB (clave de config `kb.db_path`).
 - `--stage <STAGE>` / `--backfill` — aceptados por el parser pero **todavía no implementados**; por ahora son no-ops.
+- `--only-new` — conserva ítems no vistos y descarta URLs marcadas con `feedback --ignore`.
+- `--top <N>` — devuelve como máximo los `N` ítems mejor puntuados.
+- `--min-score <f64>` — descarta ítems por debajo de este umbral de relevancia.
+- `--format <json|markdown|console>` — formato usado al imprimir el ranking.
+- `--stdout` — imprime el ranking filtrado en stdout. Los logs van a stderr para que `--format json --stdout` sea JSON válido. Un delta vacío sigue emitiendo JSON con `"items": []` y código de salida 0.
+
+### `ingest`
+
+Pasa URLs descubiertas fuera de los feeds (por ejemplo enlaces de GitHub recogidos en redes) por el mismo pipeline: deduplicación, enriquecimiento, categorización, cruce, scoring y persistencia en la KB SQLite.
+
+```sh
+repo-radar ingest --source x-social --input urls.txt --format json --stdout
+```
+
+### `feedback`
+
+Guarda un veredicto en la KB SQLite. `--ignore` suprime la URL en salidas posteriores. Los pesos de tema y fuente se ajustan de forma acotada en `[0.5, 1.5]`.
+
+```sh
+repo-radar feedback https://github.com/owner/repo --useful
+repo-radar feedback https://github.com/owner/noisy --ignore
+```
 
 ### `report`
 
@@ -218,6 +240,27 @@ limit = 25
 [[sources]]
 type = "github_skills"
 limit = 30
+
+[[sources]]
+type = "huggingface"
+kinds = ["models", "datasets", "spaces", "papers"]
+limit = 20
+
+[[sources]]
+type = "github_releases"
+repos = ["rust-lang/rust"]
+limit = 10
+
+# Proyectos propios manuales (privados, en GitLab o locales). Se fusionan con
+# los repos públicos de GitHub descubiertos por la API; las entradas de config
+# pueden sobrescribir metadata y subir `weight`.
+[[own_projects]]
+name = "biogas-platform"
+description = "Plataforma de monitoreo de biogás en GitLab"
+topics = ["iot", "biogas"]
+languages = ["Python"]
+url = "https://gitlab.com/example/biogas-platform"
+weight = 1.2
 ```
 
 ### Notas de configuración
@@ -259,6 +302,8 @@ Por default el servidor escucha en `127.0.0.1:3000`. Usá `repo-radar serve --ho
 | HackerNews | Historias con enlaces a GitHub | `type = "hackernews"` |
 | Reddit | Posts de los subreddits configurados que contienen enlaces a GitHub | `type = "reddit"` |
 | GitHub Skills | Repositorios que contienen archivos `SKILL.md` | `type = "github_skills"` |
+| Hugging Face | Modelos, datasets, Spaces y Daily Papers en tendencia | `type = "huggingface"` |
+| GitHub Releases | Feeds Atom de releases para repos `owner/repo` | `type = "github_releases"` |
 
 Múltiples fuentes se ejecutan concurrentemente y se combinan; una sola fuente configurada se usa directamente, y sin fuentes se recurre a un no-op.
 

@@ -21,6 +21,7 @@ struct OwnRepo {
 pub struct GitHubCrossRef {
     username: String,
     octocrab: octocrab::Octocrab,
+    extra_own: Vec<OwnRepoSummary>,
 }
 
 impl GitHubCrossRef {
@@ -37,13 +38,28 @@ impl GitHubCrossRef {
         let octocrab = builder
             .build()
             .map_err(|e| CrossRefError::Network(format!("failed to build GitHub client: {e}")))?;
-        Ok(Self { username, octocrab })
+        Ok(Self {
+            username,
+            octocrab,
+            extra_own: Vec::new(),
+        })
+    }
+
+    /// Attach manually declared `[[own_projects]]` that merge with GitHub repos.
+    #[must_use]
+    pub fn with_extra_own(mut self, extra_own: Vec<OwnRepoSummary>) -> Self {
+        self.extra_own = extra_own;
+        self
     }
 
     /// Create from an existing octocrab instance (useful for testing with custom base URL).
     #[doc(hidden)]
     pub fn with_octocrab(username: String, octocrab: octocrab::Octocrab) -> Self {
-        Self { username, octocrab }
+        Self {
+            username,
+            octocrab,
+            extra_own: Vec::new(),
+        }
     }
 
     /// Fetch the authenticated user's own public repos via octocrab.
@@ -57,13 +73,10 @@ impl GitHubCrossRef {
             .await
             .map_err(|e| CrossRefError::Network(format!("failed to fetch own repos: {e}")))?;
 
-        let repos = page
+        let repos: Vec<OwnRepo> = page
             .into_iter()
             .map(|r| {
-                let name = r["full_name"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string();
+                let name = r["full_name"].as_str().unwrap_or("unknown").to_string();
                 let language = r["language"].as_str().map(String::from);
                 let topics = r["topics"]
                     .as_array()
@@ -81,6 +94,29 @@ impl GitHubCrossRef {
             })
             .collect();
 
+        let mut repos = repos;
+        for extra in &self.extra_own {
+            if repos.iter().any(|r| names_overlap(&r.name, &extra.name)) {
+                if let Some(existing) = repos
+                    .iter_mut()
+                    .find(|r| names_overlap(&r.name, &extra.name))
+                {
+                    if !extra.topics.is_empty() {
+                        existing.topics = extra.topics.clone();
+                    }
+                    if existing.language.is_none() {
+                        existing.language = extra.languages.first().cloned();
+                    }
+                }
+            } else {
+                repos.push(OwnRepo {
+                    name: extra.name.clone(),
+                    language: extra.languages.first().cloned(),
+                    topics: extra.topics.clone(),
+                });
+            }
+        }
+
         Ok(repos)
     }
 
@@ -95,13 +131,10 @@ impl GitHubCrossRef {
             .await
             .map_err(|e| CrossRefError::Network(format!("failed to fetch own repos: {e}")))?;
 
-        let summaries = page
+        let summaries: Vec<OwnRepoSummary> = page
             .into_iter()
             .map(|r| {
-                let name = r["full_name"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string();
+                let name = r["full_name"].as_str().unwrap_or("unknown").to_string();
                 let description = r["description"].as_str().map(String::from);
                 let topics = r["topics"]
                     .as_array()
@@ -111,13 +144,42 @@ impl GitHubCrossRef {
                             .collect()
                     })
                     .unwrap_or_default();
+                let language = r["language"].as_str().map(String::from);
+                let html_url = r["html_url"].as_str().map(String::from);
                 OwnRepoSummary {
                     name,
                     description,
                     topics,
+                    languages: language.into_iter().collect(),
+                    url: html_url,
+                    weight: 1.0,
                 }
             })
             .collect();
+
+        let mut summaries = summaries;
+        for extra in &self.extra_own {
+            if let Some(existing) = summaries
+                .iter_mut()
+                .find(|s| names_overlap(&s.name, &extra.name))
+            {
+                if extra.description.is_some() {
+                    existing.description = extra.description.clone();
+                }
+                if !extra.topics.is_empty() {
+                    existing.topics = extra.topics.clone();
+                }
+                if !extra.languages.is_empty() {
+                    existing.languages = extra.languages.clone();
+                }
+                if extra.url.is_some() {
+                    existing.url = extra.url.clone();
+                }
+                existing.weight = extra.weight;
+            } else {
+                summaries.push(extra.clone());
+            }
+        }
 
         Ok(summaries)
     }
@@ -157,6 +219,18 @@ impl GitHubCrossRef {
             intersection as f64 / union as f64
         }
     }
+}
+
+fn names_overlap(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if a.contains('/') && b.contains('/') {
+        return false;
+    }
+    let a_tail = a.rsplit('/').next().unwrap_or(a);
+    let b_tail = b.rsplit('/').next().unwrap_or(b);
+    a_tail.eq_ignore_ascii_case(b_tail)
 }
 
 impl CrossRef for GitHubCrossRef {
@@ -277,10 +351,7 @@ mod tests {
 
     use crate::domain::model::{FeedEntry, RepoCandidate};
 
-    fn sample_analysis(
-        language: Option<&str>,
-        topics: &[&str],
-    ) -> AnalysisResult {
+    fn sample_analysis(language: Option<&str>, topics: &[&str]) -> AnalysisResult {
         AnalysisResult {
             candidate: RepoCandidate {
                 entry: FeedEntry {
@@ -356,10 +427,16 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         let result = &results[0];
-        assert!(!result.matched_repos.is_empty(), "should have at least one match");
+        assert!(
+            !result.matched_repos.is_empty(),
+            "should have at least one match"
+        );
         let m = &result.matched_repos[0];
         assert_eq!(m.own_repo, "testuser/my-cli");
-        assert!(m.relevance > 0.0, "relevance should be positive for overlapping language+topics");
+        assert!(
+            m.relevance > 0.0,
+            "relevance should be positive for overlapping language+topics"
+        );
         assert!(result.overall_relevance > 0.0);
     }
 
@@ -400,7 +477,10 @@ mod tests {
         let err = result.unwrap_err();
         match err {
             CrossRefError::Network(msg) => {
-                assert!(msg.contains("failed to fetch own repos"), "error message: {msg}");
+                assert!(
+                    msg.contains("failed to fetch own repos"),
+                    "error message: {msg}"
+                );
             }
             other => panic!("expected CrossRefError::Network, got: {other:?}"),
         }
@@ -426,7 +506,10 @@ mod tests {
         let results = crossref.cross_reference(vec![analysis]).await.unwrap();
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].matched_repos.is_empty(), "no overlap should yield empty matches");
+        assert!(
+            results[0].matched_repos.is_empty(),
+            "no overlap should yield empty matches"
+        );
         assert_eq!(results[0].overall_relevance, 0.0);
     }
 
@@ -458,13 +541,25 @@ mod tests {
             "should match 2 repos: rust-cli and rust-web"
         );
 
-        let names: Vec<&str> = result.matched_repos.iter().map(|m| m.own_repo.as_str()).collect();
+        let names: Vec<&str> = result
+            .matched_repos
+            .iter()
+            .map(|m| m.own_repo.as_str())
+            .collect();
         assert!(names.contains(&"testuser/rust-cli"));
         assert!(names.contains(&"testuser/rust-web"));
 
         // Scores should differ because overlap sets are different
-        let cli_match = result.matched_repos.iter().find(|m| m.own_repo == "testuser/rust-cli").unwrap();
-        let web_match = result.matched_repos.iter().find(|m| m.own_repo == "testuser/rust-web").unwrap();
+        let cli_match = result
+            .matched_repos
+            .iter()
+            .find(|m| m.own_repo == "testuser/rust-cli")
+            .unwrap();
+        let web_match = result
+            .matched_repos
+            .iter()
+            .find(|m| m.own_repo == "testuser/rust-web")
+            .unwrap();
         // rust-cli: {rust, cli} vs {rust, cli, async} → intersection=2, union=3 → 0.667
         // rust-web: {rust, web, async} vs {rust, cli, async} → intersection=2, union=4 → 0.5
         assert!(

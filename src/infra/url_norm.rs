@@ -1,0 +1,284 @@
+use url::Url;
+
+const HF_RESERVED: &[&str] = &[
+    "api",
+    "blog",
+    "docs",
+    "pricing",
+    "login",
+    "join",
+    "settings",
+    "chat",
+    "welcome",
+    "privacy",
+    "terms",
+    "support",
+    "organizations",
+    "new",
+    "search",
+    "models",
+    "datasets",
+    "spaces",
+    "papers",
+];
+
+/// Hugging Face resource identity used for KB keys and passthrough candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HuggingFaceIdentity {
+    pub kind: &'static str,
+    pub owner: String,
+    pub name: String,
+}
+
+impl HuggingFaceIdentity {
+    /// Stable KB identity such as `hf:model/gpt2` or `hf:dataset/squad`.
+    #[must_use]
+    pub fn kb_id(&self) -> String {
+        if self.owner.is_empty() {
+            format!("hf:{}/{}", self.kind, self.name)
+        } else {
+            format!("hf:{}/{}/{}", self.kind, self.owner, self.name)
+        }
+    }
+}
+
+fn canonical_host(host: &str) -> String {
+    let host = host.trim_start_matches("www.").to_ascii_lowercase();
+    if host == "hf.co" {
+        "huggingface.co".into()
+    } else {
+        host
+    }
+}
+
+/// Normalize a repository URL for deduplication and seen-store lookups.
+#[must_use]
+pub fn normalize_repo_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = Url::parse(trimmed).ok()?;
+    Some(normalize_parsed_url(&url))
+}
+
+/// Normalize an already-parsed URL.
+#[must_use]
+pub fn normalize_parsed_url(url: &Url) -> String {
+    let host = url.host_str().map(canonical_host);
+
+    if host.as_deref() == Some("github.com")
+        && let Some((owner, repo)) = github_owner_repo(url)
+    {
+        return format!(
+            "https://github.com/{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        );
+    }
+
+    if host.as_deref() == Some("huggingface.co")
+        && let Some(id) = huggingface_identity(url)
+    {
+        return match id.kind {
+            "dataset" if id.owner.is_empty() => {
+                format!("https://huggingface.co/datasets/{}", id.name)
+            }
+            "dataset" => format!("https://huggingface.co/datasets/{}/{}", id.owner, id.name),
+            "space" => format!("https://huggingface.co/spaces/{}/{}", id.owner, id.name),
+            "paper" => format!("https://huggingface.co/papers/{}", id.name),
+            _ if id.owner.is_empty() => format!("https://huggingface.co/{}", id.name),
+            _ => format!("https://huggingface.co/{}/{}", id.owner, id.name),
+        };
+    }
+
+    let mut normalized = url.clone();
+    if let Some(host) = host {
+        let _ = normalized.set_host(Some(&host));
+    }
+    normalized.set_fragment(None);
+    normalized.set_query(None);
+    let mut s = normalized.to_string();
+    if s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// True when two URLs refer to the same normalized resource.
+#[must_use]
+pub fn urls_equivalent(a: &str, b: &str) -> bool {
+    match (normalize_repo_url(a), normalize_repo_url(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+/// Parse `owner` and `repo` from a GitHub URL.
+#[must_use]
+pub fn github_owner_repo(url: &Url) -> Option<(String, String)> {
+    let host = url.host_str().map(canonical_host)?;
+    if host != "github.com" {
+        return None;
+    }
+    let mut segments = url.path_segments()?;
+    let owner = segments.next().filter(|s| !s.is_empty())?;
+    let repo = segments.next().filter(|s| !s.is_empty())?;
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    Some((owner.to_string(), repo.to_string()))
+}
+
+/// Parse a Hugging Face URL into a typed identity.
+#[must_use]
+pub fn huggingface_identity(url: &Url) -> Option<HuggingFaceIdentity> {
+    let host = url.host_str().map(canonical_host)?;
+    if host != "huggingface.co" {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match segments.as_slice() {
+        ["datasets", name] => Some(HuggingFaceIdentity {
+            kind: "dataset",
+            owner: String::new(),
+            name: (*name).to_string(),
+        }),
+        ["datasets", owner, name, ..] => Some(HuggingFaceIdentity {
+            kind: "dataset",
+            owner: (*owner).to_string(),
+            name: (*name).to_string(),
+        }),
+        ["spaces", owner, name, ..] => Some(HuggingFaceIdentity {
+            kind: "space",
+            owner: (*owner).to_string(),
+            name: (*name).to_string(),
+        }),
+        ["models", owner, name, ..] => Some(HuggingFaceIdentity {
+            kind: "model",
+            owner: (*owner).to_string(),
+            name: (*name).to_string(),
+        }),
+        ["models", name] => Some(HuggingFaceIdentity {
+            kind: "model",
+            owner: String::new(),
+            name: (*name).to_string(),
+        }),
+        ["papers", id, ..] => Some(HuggingFaceIdentity {
+            kind: "paper",
+            owner: String::new(),
+            name: (*id).to_string(),
+        }),
+        [name] if !HF_RESERVED.contains(name) => Some(HuggingFaceIdentity {
+            kind: "model",
+            owner: String::new(),
+            name: (*name).to_string(),
+        }),
+        [owner, name, ..] if !HF_RESERVED.contains(owner) => Some(HuggingFaceIdentity {
+            kind: "model",
+            owner: (*owner).to_string(),
+            name: (*name).to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// Parse `owner`/`name` from a Hugging Face URL.
+#[must_use]
+pub fn huggingface_owner_repo(url: &Url) -> Option<(String, String)> {
+    let id = huggingface_identity(url)?;
+    let owner = format!("hf:{}", id.kind);
+    let name = if id.owner.is_empty() {
+        id.name
+    } else {
+        format!("{}/{}", id.owner, id.name)
+    };
+    Some((owner, name))
+}
+
+/// KB primary key for a discovered URL.
+#[must_use]
+pub fn kb_identity_key(url: &Url) -> Option<String> {
+    if let Some((owner, repo)) = github_owner_repo(url) {
+        return Some(format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ));
+    }
+    huggingface_identity(url).map(|id| id.kb_id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_url_strips_git_suffix_and_extra_path() {
+        assert_eq!(
+            normalize_repo_url("https://github.com/owner/repo.git").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+        assert_eq!(
+            normalize_repo_url("https://github.com/owner/repo/tree/main").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+    }
+
+    #[test]
+    fn github_url_normalizes_www_and_case() {
+        assert_eq!(
+            normalize_repo_url("https://WWW.GitHub.com/Owner/Repo").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+        assert!(urls_equivalent(
+            "https://www.github.com/Owner/Repo.git",
+            "https://github.com/owner/repo"
+        ));
+    }
+
+    #[test]
+    fn empty_and_invalid_urls_return_none() {
+        assert!(normalize_repo_url("").is_none());
+        assert!(normalize_repo_url("not a url").is_none());
+    }
+
+    #[test]
+    fn huggingface_model_url_parses_owner_name() {
+        let url = Url::parse("https://huggingface.co/meta-llama/Llama-3.1-8B").unwrap();
+        assert_eq!(
+            huggingface_owner_repo(&url),
+            Some(("hf:model".into(), "meta-llama/Llama-3.1-8B".into()))
+        );
+    }
+
+    #[test]
+    fn huggingface_single_segment_model_and_dataset_do_not_collide() {
+        let model = Url::parse("https://hf.co/gpt2").unwrap();
+        let dataset = Url::parse("https://huggingface.co/datasets/gpt2").unwrap();
+        assert_eq!(
+            huggingface_identity(&model).unwrap().kb_id(),
+            "hf:model/gpt2"
+        );
+        assert_eq!(
+            huggingface_identity(&dataset).unwrap().kb_id(),
+            "hf:dataset/gpt2"
+        );
+        assert_ne!(normalize_parsed_url(&model), normalize_parsed_url(&dataset));
+    }
+
+    #[test]
+    fn huggingface_rejects_reserved_paths() {
+        let blog = Url::parse("https://huggingface.co/blog/intro").unwrap();
+        let docs = Url::parse("https://huggingface.co/docs/hub").unwrap();
+        assert!(huggingface_identity(&blog).is_none());
+        assert!(huggingface_identity(&docs).is_none());
+    }
+
+    #[test]
+    fn huggingface_spaces_require_owner_and_name() {
+        let space = Url::parse("https://huggingface.co/spaces/acme/demo").unwrap();
+        assert_eq!(
+            huggingface_identity(&space).unwrap().kb_id(),
+            "hf:space/acme/demo"
+        );
+    }
+}

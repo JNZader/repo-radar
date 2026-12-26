@@ -12,9 +12,12 @@ use crate::infra::error::SourceError;
 
 const HN_API_BASE: &str = "https://hacker-news.firebaseio.com/v0";
 
-/// Fetches "Show HN" stories from the HackerNews API that link to GitHub repos.
+/// Fetches HackerNews stories that link to GitHub repos.
+///
+/// `kind` selects the story list: `show` (launches, default), `top`, `new`, or `best`.
 pub struct HackerNewsSource {
     limit: usize,
+    kind: String,
     client: reqwest::Client,
     /// Override base URL for testing.
     api_base: String,
@@ -23,8 +26,14 @@ pub struct HackerNewsSource {
 impl HackerNewsSource {
     #[must_use]
     pub fn new(limit: usize, client: reqwest::Client) -> Self {
+        Self::with_kind(limit, "show".into(), client)
+    }
+
+    #[must_use]
+    pub fn with_kind(limit: usize, kind: String, client: reqwest::Client) -> Self {
         Self {
             limit,
+            kind,
             client,
             api_base: HN_API_BASE.to_string(),
         }
@@ -35,6 +44,7 @@ impl HackerNewsSource {
     fn with_api_base(limit: usize, client: reqwest::Client, api_base: String) -> Self {
         Self {
             limit,
+            kind: "show".into(),
             client,
             api_base,
         }
@@ -55,9 +65,10 @@ struct HnItem {
 impl Source for HackerNewsSource {
     fn fetch(&self) -> impl Future<Output = Result<Vec<FeedEntry>, SourceError>> + Send {
         let limit = self.limit;
+        let kind = self.kind.clone();
         let client = self.client.clone();
         let api_base = self.api_base.clone();
-        async move { fetch_show_hn(&api_base, limit, &client).await }
+        async move { fetch_hn_stories(&api_base, &kind, limit, &client).await }
     }
 
     fn name(&self) -> &'static str {
@@ -65,14 +76,24 @@ impl Source for HackerNewsSource {
     }
 }
 
-async fn fetch_show_hn(
+fn hn_list_endpoint(kind: &str) -> &'static str {
+    match kind {
+        "top" => "topstories.json",
+        "new" => "newstories.json",
+        "best" => "beststories.json",
+        _ => "showstories.json",
+    }
+}
+
+async fn fetch_hn_stories(
     api_base: &str,
+    kind: &str,
     limit: usize,
     client: &reqwest::Client,
 ) -> Result<Vec<FeedEntry>, SourceError> {
-    info!(limit = limit, "fetching HN Show stories");
+    info!(limit = limit, kind, "fetching HN stories");
 
-    let show_url = format!("{api_base}/showstories.json");
+    let show_url = format!("{api_base}/{}", hn_list_endpoint(kind));
     let story_ids: Vec<u64> = client
         .get(&show_url)
         .send()
@@ -83,7 +104,7 @@ async fn fetch_show_hn(
         })?
         .json()
         .await
-        .map_err(|e| SourceError::ParseFailed(format!("HN showstories: {e}")))?;
+        .map_err(|e| SourceError::ParseFailed(format!("HN {kind} stories: {e}")))?;
 
     let ids_to_fetch = &story_ids[..story_ids.len().min(limit)];
     info!(count = ids_to_fetch.len(), "fetching HN story details");
@@ -124,17 +145,17 @@ fn hn_item_to_feed_entry(item: &HnItem) -> Option<FeedEntry> {
     }
 
     // Must have at least owner/repo path segments
-    let segments: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segments.len() < 2 {
         return None;
     }
 
     // Normalize to just owner/repo
-    let repo_url =
-        Url::parse(&format!("https://github.com/{}/{}", segments[0], segments[1])).ok()?;
+    let repo_url = Url::parse(&format!(
+        "https://github.com/{}/{}",
+        segments[0], segments[1]
+    ))
+    .ok()?;
 
     let published = item
         .time
@@ -147,6 +168,20 @@ fn hn_item_to_feed_entry(item: &HnItem) -> Option<FeedEntry> {
         published,
         source_name: "hackernews".to_string(),
     })
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn hn_list_endpoint_maps_known_kinds() {
+        assert_eq!(hn_list_endpoint("show"), "showstories.json");
+        assert_eq!(hn_list_endpoint("top"), "topstories.json");
+        assert_eq!(hn_list_endpoint("new"), "newstories.json");
+        assert_eq!(hn_list_endpoint("best"), "beststories.json");
+        assert_eq!(hn_list_endpoint("unknown"), "showstories.json");
+    }
 }
 
 #[cfg(test)]
@@ -199,11 +234,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let source = HackerNewsSource::with_api_base(
-            10,
-            reqwest::Client::new(),
-            server.uri(),
-        );
+        let source = HackerNewsSource::with_api_base(10, reqwest::Client::new(), server.uri());
         let entries = source.fetch().await.unwrap();
 
         assert_eq!(entries.len(), 2);
@@ -232,11 +263,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let source = HackerNewsSource::with_api_base(
-            10,
-            reqwest::Client::new(),
-            server.uri(),
-        );
+        let source = HackerNewsSource::with_api_base(10, reqwest::Client::new(), server.uri());
         let entries = source.fetch().await.unwrap();
         assert!(entries.is_empty());
     }
@@ -247,9 +274,7 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/showstories.json"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(vec![1u64, 2, 3, 4, 5]),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![1u64, 2, 3, 4, 5]))
             .mount(&server)
             .await;
 

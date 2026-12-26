@@ -75,6 +75,33 @@ pub struct OwnRepoSummary {
     pub name: String,
     pub description: Option<String>,
     pub topics: Vec<String>,
+    /// Optional language hints (from GitHub or `[[own_projects]]`).
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Optional canonical URL used for deduplication against discovered repos.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Relative weight applied when this project contributes to a score.
+    /// Defaults to `1.0`. Config entries may boost or dampen a project.
+    #[serde(default = "default_own_repo_weight")]
+    pub weight: f64,
+}
+
+const fn default_own_repo_weight() -> f64 {
+    1.0
+}
+
+impl Default for OwnRepoSummary {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: None,
+            topics: Vec::new(),
+            languages: Vec::new(),
+            url: None,
+            weight: 1.0,
+        }
+    }
 }
 
 /// Result of analyzing a repo's content.
@@ -103,7 +130,6 @@ pub struct RepoMatch {
     pub relevance: f64,
     pub reason: String,
 }
-
 
 /// Impact estimate for an extracted idea.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
