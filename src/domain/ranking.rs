@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::domain::feedback::{ScoreWeights, combined_multiplier};
 use crate::domain::model::CrossRefResult;
-use crate::infra::url_norm::normalize_parsed_url;
+use crate::infra::url_norm::{base_repo_identity, normalize_parsed_url, url_matches_ignore};
 
 /// Options that shape bot-facing ranked output.
 #[derive(Debug, Clone, Default)]
@@ -10,6 +12,8 @@ pub struct RankOptions {
     pub only_new: bool,
     pub top: Option<usize>,
     pub min_score: Option<f64>,
+    pub max_per_source: Option<usize>,
+    pub max_per_repo: Option<usize>,
 }
 
 /// Machine-readable scan/ingest payload written to stdout for bots.
@@ -60,13 +64,12 @@ pub fn rank_results(
     }
 
     results.retain(|result| {
+        let raw = result.analysis.candidate.entry.repo_url.as_str();
         let url = normalize_parsed_url(&result.analysis.candidate.entry.repo_url);
-        if is_ignored(&url) || is_ignored(result.analysis.candidate.entry.repo_url.as_str()) {
+        if url_matches_ignore(&url, &is_ignored) || url_matches_ignore(raw, &is_ignored) {
             return false;
         }
-        if opts.only_new
-            && (is_seen(&url) || is_seen(result.analysis.candidate.entry.repo_url.as_str()))
-        {
+        if opts.only_new && (is_seen(&url) || is_seen(raw)) {
             return false;
         }
         if let Some(min) = opts.min_score
@@ -83,11 +86,55 @@ pub fn rank_results(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    results = apply_diversity_caps(results, opts.max_per_source, opts.max_per_repo);
+
     if let Some(n) = opts.top {
         results.truncate(n);
     }
 
     results
+}
+
+/// Keep at most `max_per_source` / `max_per_repo` items, walking score-descending order.
+fn apply_diversity_caps(
+    results: Vec<CrossRefResult>,
+    max_per_source: Option<usize>,
+    max_per_repo: Option<usize>,
+) -> Vec<CrossRefResult> {
+    if max_per_source.is_none() && max_per_repo.is_none() {
+        return results;
+    }
+
+    let mut source_counts: HashMap<String, usize> = HashMap::new();
+    let mut repo_counts: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::with_capacity(results.len());
+
+    for result in results {
+        if let Some(max) = max_per_repo {
+            let key = base_repo_identity(&result.analysis.candidate.entry.repo_url);
+            if repo_counts.get(&key).copied().unwrap_or(0) >= max {
+                continue;
+            }
+        }
+        if let Some(max) = max_per_source {
+            let key = result.analysis.candidate.entry.source_name.as_str();
+            if source_counts.get(key).copied().unwrap_or(0) >= max {
+                continue;
+            }
+        }
+        if max_per_repo.is_some() {
+            let key = base_repo_identity(&result.analysis.candidate.entry.repo_url);
+            *repo_counts.entry(key).or_insert(0) += 1;
+        }
+        if max_per_source.is_some() {
+            *source_counts
+                .entry(result.analysis.candidate.entry.source_name.clone())
+                .or_insert(0) += 1;
+        }
+        kept.push(result);
+    }
+
+    kept
 }
 
 /// Build a stable JSON payload, including the empty-items case.
@@ -110,12 +157,21 @@ mod tests {
     use url::Url;
 
     fn result(name: &str, score: f64, source: &str) -> CrossRefResult {
+        result_with_url(
+            name,
+            score,
+            source,
+            &format!("https://github.com/owner/{name}"),
+        )
+    }
+
+    fn result_with_url(name: &str, score: f64, source: &str, url: &str) -> CrossRefResult {
         CrossRefResult {
             analysis: AnalysisResult {
                 candidate: RepoCandidate {
                     entry: FeedEntry {
                         title: name.into(),
-                        repo_url: Url::parse(&format!("https://github.com/owner/{name}")).unwrap(),
+                        repo_url: Url::parse(url).unwrap(),
                         description: Some("desc".into()),
                         published: None,
                         source_name: source.into(),
@@ -244,5 +300,197 @@ mod tests {
             |_| false,
         );
         assert!(ranked.is_empty());
+    }
+
+    #[test]
+    fn max_per_repo_keeps_one_release_tag_before_top() {
+        let ranked = rank_results(
+            vec![
+                result_with_url(
+                    "uv-old",
+                    0.99,
+                    "github-releases",
+                    "https://github.com/astral-sh/uv/releases/tag/0.13.12",
+                ),
+                result_with_url(
+                    "uv-new",
+                    0.98,
+                    "github-releases",
+                    "https://github.com/astral-sh/uv/releases/tag/0.13.16",
+                ),
+                result_with_url(
+                    "uv-mid",
+                    0.97,
+                    "github-releases",
+                    "https://github.com/astral-sh/uv/releases/tag/0.13.14",
+                ),
+                result("other-a", 0.80, "github-trending"),
+                result("other-b", 0.70, "hackernews"),
+            ],
+            &RankOptions {
+                top: Some(5),
+                max_per_repo: Some(1),
+                ..RankOptions::default()
+            },
+            &ScoreWeights::default(),
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(
+            ranked[0].analysis.candidate.entry.repo_url.as_str(),
+            "https://github.com/astral-sh/uv/releases/tag/0.13.12"
+        );
+        let uv_count = ranked
+            .iter()
+            .filter(|item| {
+                item.analysis
+                    .candidate
+                    .entry
+                    .repo_url
+                    .as_str()
+                    .contains("/astral-sh/uv")
+            })
+            .count();
+        assert_eq!(uv_count, 1);
+        assert!(
+            ranked
+                .iter()
+                .any(|item| item.analysis.candidate.repo_name == "other-a")
+        );
+        assert!(
+            ranked
+                .iter()
+                .any(|item| item.analysis.candidate.repo_name == "other-b")
+        );
+    }
+
+    #[test]
+    fn max_per_source_balances_top_output() {
+        let ranked = rank_results(
+            vec![
+                result("hf-1", 0.99, "huggingface-models"),
+                result("hf-2", 0.98, "huggingface-models"),
+                result("hf-3", 0.97, "huggingface-models"),
+                result("hf-4", 0.96, "huggingface-models"),
+                result("gh-1", 0.80, "github-trending"),
+                result("gh-2", 0.79, "github-trending"),
+                result("hn-1", 0.70, "hackernews"),
+                result("rel-1", 0.60, "github-releases"),
+            ],
+            &RankOptions {
+                top: Some(5),
+                max_per_source: Some(2),
+                ..RankOptions::default()
+            },
+            &ScoreWeights::default(),
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(ranked.len(), 5);
+        let mut counts = std::collections::HashMap::<&str, usize>::new();
+        for item in &ranked {
+            *counts
+                .entry(item.analysis.candidate.entry.source_name.as_str())
+                .or_insert(0) += 1;
+        }
+        assert!(counts.values().all(|count| *count <= 2));
+        assert_eq!(counts.get("huggingface-models"), Some(&2));
+        assert_eq!(counts.get("github-trending"), Some(&2));
+        assert_eq!(counts.get("hackernews"), Some(&1));
+        assert_eq!(ranked[0].analysis.candidate.repo_name, "hf-1");
+        assert_eq!(ranked[1].analysis.candidate.repo_name, "hf-2");
+    }
+
+    #[test]
+    fn only_new_treats_release_tags_as_distinct() {
+        let ranked = rank_results(
+            vec![
+                result_with_url(
+                    "seen-tag",
+                    0.9,
+                    "github-releases",
+                    "https://github.com/owner/repo/releases/tag/v1.0.0",
+                ),
+                result_with_url(
+                    "fresh-tag",
+                    0.8,
+                    "github-releases",
+                    "https://github.com/owner/repo/releases/tag/v1.1.0",
+                ),
+            ],
+            &RankOptions {
+                only_new: true,
+                ..RankOptions::default()
+            },
+            &ScoreWeights::default(),
+            |url| url.contains("/releases/tag/v1.0.0"),
+            |_| false,
+        );
+        assert_eq!(ranked.len(), 1);
+        assert!(
+            ranked[0]
+                .analysis
+                .candidate
+                .entry
+                .repo_url
+                .as_str()
+                .contains("v1.1.0")
+        );
+    }
+
+    #[test]
+    fn ignoring_base_repo_suppresses_release_urls() {
+        let ranked = rank_results(
+            vec![
+                result_with_url(
+                    "release",
+                    0.9,
+                    "github-releases",
+                    "https://github.com/owner/repo/releases/tag/v1.1.0",
+                ),
+                result("keep", 0.8, "rss"),
+            ],
+            &RankOptions::default(),
+            &ScoreWeights::default(),
+            |_| false,
+            |url| url == "https://github.com/owner/repo",
+        );
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].analysis.candidate.repo_name, "keep");
+    }
+
+    #[test]
+    fn ignoring_one_release_keeps_later_tags() {
+        let ranked = rank_results(
+            vec![
+                result_with_url(
+                    "old",
+                    0.9,
+                    "github-releases",
+                    "https://github.com/owner/repo/releases/tag/v1.0.0",
+                ),
+                result_with_url(
+                    "new",
+                    0.8,
+                    "github-releases",
+                    "https://github.com/owner/repo/releases/tag/v1.1.0",
+                ),
+            ],
+            &RankOptions::default(),
+            &ScoreWeights::default(),
+            |_| false,
+            |url| url == "https://github.com/owner/repo/releases/tag/v1.0.0",
+        );
+        assert_eq!(ranked.len(), 1);
+        assert!(
+            ranked[0]
+                .analysis
+                .candidate
+                .entry
+                .repo_url
+                .as_str()
+                .contains("v1.1.0")
+        );
     }
 }

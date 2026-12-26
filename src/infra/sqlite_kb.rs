@@ -263,17 +263,18 @@ impl SqliteKb {
     }
 
     /// Return true when the URL was marked `--ignore`.
+    ///
+    /// A GitHub release URL is also ignored when its base `owner/repo` was ignored.
     pub fn is_ignored(&self, url: &str) -> Result<bool, KbError> {
-        let normalized = normalize_repo_url(url).unwrap_or_else(|| url.trim().to_string());
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let verdict: Option<String> = conn
-            .query_row(
-                "SELECT verdict FROM feedback WHERE url = ?1",
-                [&normalized],
-                |row| row.get(0),
-            )
-            .ok();
-        Ok(verdict.as_deref() == Some("ignore"))
+        let ignored = self.ignored_urls()?;
+        let ignored: std::collections::HashSet<String> = ignored
+            .into_iter()
+            .map(|item| normalize_repo_url(&item).unwrap_or(item))
+            .collect();
+        Ok(crate::infra::url_norm::url_matches_ignore(
+            url,
+            |candidate| ignored.contains(candidate),
+        ))
     }
 
     /// Load every ignored URL.

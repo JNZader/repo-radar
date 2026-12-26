@@ -511,6 +511,375 @@ fn scan_accumulate_persists_when_repoforge_missing() {
 }
 
 #[test]
+fn ingest_max_per_repo_prevents_release_tags_from_filling_top() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let input = tmp.path().join("releases.txt");
+    std::fs::write(
+        &input,
+        "\
+https://github.com/astral-sh/uv/releases/tag/0.13.12
+https://github.com/astral-sh/uv/releases/tag/0.13.16
+https://github.com/astral-sh/uv/releases/tag/0.13.14
+https://github.com/tokio-rs/tokio
+https://github.com/rust-lang/rust
+",
+    )
+    .unwrap();
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "github-releases",
+            "--input",
+            input.to_str().unwrap(),
+            "--max-per-repo",
+            "1",
+            "--top",
+            "5",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    let items = json["items"].as_array().unwrap();
+    let uv_count = items
+        .iter()
+        .filter(|item| {
+            item["analysis"]["candidate"]["entry"]["repo_url"]
+                .as_str()
+                .unwrap_or("")
+                .contains("/astral-sh/uv")
+        })
+        .count();
+    assert_eq!(
+        uv_count, 1,
+        "multiple uv release tags must not fill --top: {json}"
+    );
+    assert!(
+        items.iter().any(|item| {
+            item["analysis"]["candidate"]["repo_name"]
+                .as_str()
+                .unwrap_or("")
+                == "tokio"
+        }),
+        "other repos must still appear: {json}"
+    );
+}
+
+#[test]
+fn ingest_max_per_source_caps_single_source_top_output() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let input = tmp.path().join("urls.txt");
+    std::fs::write(
+        &input,
+        "\
+https://github.com/rust-lang/rust
+https://github.com/tokio-rs/tokio
+https://github.com/serde-rs/serde
+https://github.com/clap-rs/clap
+",
+    )
+    .unwrap();
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "huggingface-models",
+            "--input",
+            input.to_str().unwrap(),
+            "--max-per-source",
+            "2",
+            "--top",
+            "5",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        json["count"], 2,
+        "a single high-volume source must not fill --top 5 when --max-per-source 2: {json}"
+    );
+}
+
+#[test]
+fn release_tag_only_new_keeps_later_tags() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let first_input = tmp.path().join("v1.txt");
+    std::fs::write(
+        &first_input,
+        "https://github.com/owner/repo/releases/tag/v1.0.0\n",
+    )
+    .unwrap();
+
+    let first = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "github-releases",
+            "--input",
+            first_input.to_str().unwrap(),
+            "--only-new",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&first.stdout).trim()).unwrap();
+    assert_eq!(json["count"], 1, "first release must be emitted: {json}");
+    assert!(
+        json["items"][0]["analysis"]["candidate"]["entry"]["repo_url"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/releases/tag/v1.0.0"),
+        "release tag must be preserved in output: {json}"
+    );
+
+    let repeat = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "github-releases",
+            "--input",
+            first_input.to_str().unwrap(),
+            "--only-new",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(repeat.status.success());
+    let json_repeat: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&repeat.stdout).trim()).unwrap();
+    assert_eq!(
+        json_repeat["count"], 0,
+        "re-running the same release tag must be suppressed: {json_repeat}"
+    );
+
+    let second_input = tmp.path().join("v1.1.txt");
+    std::fs::write(
+        &second_input,
+        "https://github.com/owner/repo/releases/tag/v1.1.0\n",
+    )
+    .unwrap();
+    let second = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "github-releases",
+            "--input",
+            second_input.to_str().unwrap(),
+            "--only-new",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let json_second: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&second.stdout).trim()).unwrap();
+    assert_eq!(
+        json_second["count"], 1,
+        "a newer release of the same repo must still come through: {json_second}"
+    );
+    assert!(
+        json_second["items"][0]["analysis"]["candidate"]["entry"]["repo_url"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/releases/tag/v1.1.0"),
+        "newer release tag must be preserved: {json_second}"
+    );
+}
+
+#[test]
+fn skipped_diversity_items_are_not_marked_seen() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let input = tmp.path().join("releases.txt");
+    std::fs::write(
+        &input,
+        "\
+https://github.com/owner/repo/releases/tag/v1.0.0
+https://github.com/owner/repo/releases/tag/v1.1.0
+",
+    )
+    .unwrap();
+
+    let first = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "github-releases",
+            "--input",
+            input.to_str().unwrap(),
+            "--only-new",
+            "--max-per-repo",
+            "1",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&first.stdout).trim()).unwrap();
+    assert_eq!(json["count"], 1, "cap must emit only one release: {json}");
+
+    let second = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "github-releases",
+            "--input",
+            input.to_str().unwrap(),
+            "--only-new",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let json_second: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&second.stdout).trim()).unwrap();
+    assert_eq!(
+        json_second["count"], 1,
+        "the release skipped only by --max-per-repo must remain unseen: {json_second}"
+    );
+}
+
+#[test]
+fn feedback_ignore_base_repo_suppresses_release_urls() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+
+    let fb = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "feedback",
+            "https://github.com/owner/repo",
+            "--ignore",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fb.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+
+    let input = tmp.path().join("releases.txt");
+    std::fs::write(
+        &input,
+        "\
+https://github.com/owner/repo/releases/tag/v1.1.0
+https://github.com/tokio-rs/tokio
+",
+    )
+    .unwrap();
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "ingest",
+            "--source",
+            "github-releases",
+            "--input",
+            input.to_str().unwrap(),
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    let items = json["items"].as_array().unwrap();
+    assert!(
+        items.iter().all(|item| {
+            !item["analysis"]["candidate"]["entry"]["repo_url"]
+                .as_str()
+                .unwrap_or("")
+                .contains("/owner/repo")
+        }),
+        "repo-level ignore must suppress release URLs: {json}"
+    );
+    assert!(
+        items.iter().any(|item| {
+            item["analysis"]["candidate"]["repo_name"]
+                .as_str()
+                .unwrap_or("")
+                == "tokio"
+        }),
+        "non-ignored repo must remain: {json}"
+    );
+}
+
+#[test]
 fn feedback_rejects_invalid_url() {
     let tmp = TempDir::new().unwrap();
     let config = write_min_config(&tmp);
