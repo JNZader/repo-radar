@@ -177,7 +177,10 @@ where
         // Semantic pre-scoring: score each candidate against own repos when available.
         let mut candidates = candidates;
         if let Some(ref own_repos) = self.own_repos {
-            info!(own_repo_count = own_repos.len(), "running semantic pre-scoring");
+            info!(
+                own_repo_count = own_repos.len(),
+                "running semantic pre-scoring"
+            );
             for candidate in &mut candidates {
                 candidate.semantic_score = semantic_score(
                     candidate.entry.description.as_deref(),
@@ -198,7 +201,12 @@ where
         let candidates_for_analysis = {
             let top_n = self.analyzer_config.deep_analysis_top_n;
             let min_rel = self.analyzer_config.deep_analysis_min_relevance;
-            if top_n > 0 && self.own_repos.is_some() {
+            if top_n > 0
+                && self
+                    .own_repos
+                    .as_ref()
+                    .is_some_and(|repos| !repos.is_empty())
+            {
                 let mut scored = candidates.clone();
                 scored.sort_by(|a, b| {
                     b.semantic_score
@@ -280,8 +288,14 @@ where
     pub async fn run_with_kb(
         &mut self,
         kb_pipeline: &KbPipeline,
-    ) -> Result<(PipelineReport, Vec<crate::domain::model::CrossRefResult>, KbReport), PipelineError>
-    {
+    ) -> Result<
+        (
+            PipelineReport,
+            Vec<crate::domain::model::CrossRefResult>,
+            KbReport,
+        ),
+        PipelineError,
+    > {
         self.emit_progress("fetch", 10, "Fetching feeds...");
         info!("fetching entries from source");
         let entries = self.source.fetch().await?;
@@ -321,7 +335,10 @@ where
         // Semantic pre-scoring
         let mut candidates = candidates;
         if let Some(ref own_repos) = self.own_repos {
-            info!(own_repo_count = own_repos.len(), "running semantic pre-scoring");
+            info!(
+                own_repo_count = own_repos.len(),
+                "running semantic pre-scoring"
+            );
             for candidate in &mut candidates {
                 candidate.semantic_score = semantic_score(
                     candidate.entry.description.as_deref(),
@@ -335,7 +352,12 @@ where
         let candidates_for_analysis = {
             let top_n = self.analyzer_config.deep_analysis_top_n;
             let min_rel = self.analyzer_config.deep_analysis_min_relevance;
-            if top_n > 0 && self.own_repos.is_some() {
+            if top_n > 0
+                && self
+                    .own_repos
+                    .as_ref()
+                    .is_some_and(|repos| !repos.is_empty())
+            {
                 let mut scored = candidates.clone();
                 scored.sort_by(|a, b| {
                     b.semantic_score
@@ -492,7 +514,16 @@ mod tests {
         let stage_names: Vec<&str> = stages.iter().map(|(s, _, _)| s.as_str()).collect();
         assert_eq!(
             stage_names,
-            vec!["fetch", "dedupe", "filter", "categorize", "analyze", "crossref", "report", "complete"]
+            vec![
+                "fetch",
+                "dedupe",
+                "filter",
+                "categorize",
+                "analyze",
+                "crossref",
+                "report",
+                "complete"
+            ]
         );
 
         // Verify percentages are monotonically increasing
@@ -547,12 +578,17 @@ mod tests {
         async fn fetch(&self) -> Result<Vec<FeedEntry>, SourceError> {
             Err(SourceError::ParseFailed("source boom".into()))
         }
-        fn name(&self) -> &'static str { "failing-source" }
+        fn name(&self) -> &'static str {
+            "failing-source"
+        }
     }
 
     struct FailingFilter;
     impl Filter for FailingFilter {
-        async fn filter(&self, _entries: Vec<FeedEntry>) -> Result<Vec<RepoCandidate>, FilterError> {
+        async fn filter(
+            &self,
+            _entries: Vec<FeedEntry>,
+        ) -> Result<Vec<RepoCandidate>, FilterError> {
             Err(FilterError::GitHubApi("filter boom".into()))
         }
     }
@@ -560,17 +596,20 @@ mod tests {
     /// A source that returns N feed entries with valid-enough URLs for dedup.
     struct CountingSource(usize);
     impl Source for CountingSource {
-        fn fetch(&self) -> impl std::future::Future<Output = Result<Vec<FeedEntry>, SourceError>> + Send {
+        fn fetch(
+            &self,
+        ) -> impl std::future::Future<Output = Result<Vec<FeedEntry>, SourceError>> + Send {
+            use crate::domain::model::FeedEntry;
             use chrono::Utc;
             use url::Url;
-            use crate::domain::model::FeedEntry;
 
             let count = self.0;
             async move {
                 let entries = (0..count)
                     .map(|i| FeedEntry {
                         title: format!("repo-{i}"),
-                        repo_url: Url::parse(&format!("https://github.com/owner/repo-{i}")).unwrap(),
+                        repo_url: Url::parse(&format!("https://github.com/owner/repo-{i}"))
+                            .unwrap(),
                         description: None,
                         published: Some(Utc::now()),
                         source_name: "test".into(),
@@ -579,7 +618,9 @@ mod tests {
                 Ok(entries)
             }
         }
-        fn name(&self) -> &'static str { "counting-source" }
+        fn name(&self) -> &'static str {
+            "counting-source"
+        }
     }
 
     #[tokio::test]
@@ -675,7 +716,10 @@ mod tests {
         let (report, _results) = pipeline.run().await.unwrap();
 
         assert_eq!(report.entries_fetched, 3);
-        assert_eq!(report.entries_new, 1, "only repo-2 is new — 0 and 1 are seen");
+        assert_eq!(
+            report.entries_new, 1,
+            "only repo-2 is new — 0 and 1 are seen"
+        );
     }
 
     #[test]
@@ -690,6 +734,9 @@ mod tests {
             reported: 3,
         };
         let output = format!("{report}");
-        assert!(output.contains("4 categorized"), "display must mention categorized count");
+        assert!(
+            output.contains("4 categorized"),
+            "display must mention categorized count"
+        );
     }
 }

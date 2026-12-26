@@ -7,24 +7,27 @@ use tracing_subscriber::EnvFilter;
 use repo_radar::adapters::analyzer::{AnalyzerAdapter, NoopAnalyzer, RepoforgeAnalyzer};
 use repo_radar::adapters::categorizer::{CategorizerAdapter, KeywordCategorizer};
 use repo_radar::adapters::compare::LlmCompareService;
-use repo_radar::adapters::crossref::{CrossRefAdapter, NoopCrossRef};
 use repo_radar::adapters::crossref::github_crossref::GitHubCrossRef;
-use repo_radar::adapters::filter::{FilterAdapter, GitHubMetadataFilter, NoopFilter};
+use repo_radar::adapters::crossref::{CrossRefAdapter, NoopCrossRef, OwnProjectsCrossRef};
+use repo_radar::adapters::filter::{
+    FilterAdapter, GitHubMetadataFilter, NoopFilter, PassThroughFilter,
+};
 use repo_radar::adapters::github::readme_fetcher::GithubReadmeFetcher;
 use repo_radar::adapters::idea_extractor::KeywordIdeaExtractor;
+use repo_radar::adapters::ingest::parse_ingest_input;
 use repo_radar::adapters::kb::LlmKbAnalyzer;
 use repo_radar::adapters::reporter::{
     ConsoleReporter, JsonReporter, MarkdownReporter, ReporterAdapter,
 };
-use repo_radar::adapters::source::{
-    GitHubSkillsSource, GitHubTrendingSource, HackerNewsSource, MultiSource, NoopSource,
-    RedditSource, RssSource,
-    SourceAdapter,
-};
 use repo_radar::adapters::web::{self, AppState};
 use repo_radar::cli::{Cli, Command, ConfigAction};
-use repo_radar::config::{config_path, load_config, write_default_config, SourceConfig};
+use repo_radar::collect::{
+    BotFlags, apply_bot_ranking, build_source, ingest_source, merged_own_repos,
+    persist_results_to_kb, render_stdout, resolve_kb_path,
+};
+use repo_radar::config::{config_path, load_config, write_default_config};
 use repo_radar::domain::compare::CompareService;
+use repo_radar::domain::feedback::FeedbackVerdict;
 use repo_radar::domain::idea_extractor::IdeaExtractor;
 use repo_radar::domain::kb::KbAnalyzer;
 use repo_radar::domain::model::CrossRefResult;
@@ -34,25 +37,39 @@ use repo_radar::infra::seen::SeenStore;
 use repo_radar::infra::sqlite_kb::SqliteKb;
 use repo_radar::pipeline::Pipeline;
 
-fn init_tracing(verbose: u8) {
+fn init_tracing(verbose: u8, stderr: bool) {
     let filter = match verbose {
         0 => "info",
         1 => "debug",
         _ => "trace",
     };
 
-    tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter)),
         )
-        .without_time()
-        .init();
+        .without_time();
+
+    if stderr {
+        builder.with_writer(std::io::stderr).init();
+    } else {
+        builder.init();
+    }
+}
+
+fn command_wants_stderr_logs(command: &Command) -> bool {
+    match command {
+        Command::Scan { stdout, format, .. } | Command::Ingest { stdout, format, .. } => {
+            *stdout || format.is_some()
+        }
+        _ => false,
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_tracing(cli.verbose);
+    init_tracing(cli.verbose, command_wants_stderr_logs(&cli.command));
 
     match cli.command {
         Command::Config { ref action } => handle_config(action, cli.config.as_deref())?,
@@ -62,14 +79,80 @@ async fn main() -> Result<()> {
             backfill: _,
             accumulate,
             ref kb_path,
-        } => handle_scan(cli.config.as_deref(), dry_run, accumulate, kb_path.clone()).await?,
+            only_new,
+            top,
+            min_score,
+            ref format,
+            stdout,
+        } => {
+            handle_scan(
+                cli.config.as_deref(),
+                dry_run,
+                accumulate,
+                kb_path.clone(),
+                BotFlags {
+                    only_new,
+                    top,
+                    min_score,
+                    format: format.clone(),
+                    stdout,
+                },
+            )
+            .await?
+        }
+        Command::Ingest {
+            ref source,
+            ref input,
+            ref kb_path,
+            only_new,
+            top,
+            min_score,
+            ref format,
+            stdout,
+        } => {
+            handle_ingest(
+                cli.config.as_deref(),
+                source,
+                input,
+                kb_path.clone(),
+                BotFlags {
+                    only_new,
+                    top,
+                    min_score,
+                    format: format.clone(),
+                    stdout,
+                },
+            )
+            .await?
+        }
+        Command::Feedback {
+            ref url,
+            useful,
+            ignore,
+            ref note,
+            ref kb_path,
+        } => handle_feedback(
+            cli.config.as_deref(),
+            url,
+            useful,
+            ignore,
+            note.as_deref(),
+            kb_path.clone(),
+        )?,
         Command::Ideas {
             ref input,
             ref output,
             min_relevance,
             print,
         } => {
-            handle_ideas(cli.config.as_deref(), input.as_deref(), output.as_deref(), min_relevance, print).await?
+            handle_ideas(
+                cli.config.as_deref(),
+                input.as_deref(),
+                output.as_deref(),
+                min_relevance,
+                print,
+            )
+            .await?
         }
         Command::Serve { port, ref host } => {
             handle_serve(cli.config.as_deref(), port, host).await?
@@ -84,12 +167,7 @@ async fn main() -> Result<()> {
             ref scan_a,
             ref scan_b,
         } => {
-            handle_diff(
-                cli.config.as_deref(),
-                scan_a.as_deref(),
-                scan_b.as_deref(),
-            )
-            .await?;
+            handle_diff(cli.config.as_deref(), scan_a.as_deref(), scan_b.as_deref()).await?;
         }
         Command::Compare {
             ref source,
@@ -114,7 +192,9 @@ async fn main() -> Result<()> {
 fn handle_config(action: &ConfigAction, config_override: Option<&std::path::Path>) -> Result<()> {
     match action {
         ConfigAction::Init => {
-            let path = config_override.map(|p| p.to_path_buf()).unwrap_or_else(config_path);
+            let path = config_override
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(config_path);
             if path.exists() {
                 eprintln!(
                     "{} Config already exists at {}",
@@ -132,8 +212,7 @@ fn handle_config(action: &ConfigAction, config_override: Option<&std::path::Path
         }
         ConfigAction::Show => {
             let config = load_config(config_override).into_diagnostic()?;
-            let toml_str =
-                toml::to_string_pretty(&config).into_diagnostic()?;
+            let toml_str = toml::to_string_pretty(&config).into_diagnostic()?;
             println!("{toml_str}");
         }
     }
@@ -145,19 +224,24 @@ async fn handle_scan(
     dry_run: bool,
     accumulate: bool,
     kb_path_override: Option<std::path::PathBuf>,
+    flags: BotFlags,
 ) -> Result<()> {
     // Check if config exists; if not, show first-run message (REQ-10)
-    let resolved_path =
-        config_path_override.map_or_else(config_path, std::path::Path::to_path_buf);
+    let resolved_path = config_path_override.map_or_else(config_path, std::path::Path::to_path_buf);
 
     if !resolved_path.exists() {
         let xdg_path = config_path();
-        println!(
+        let welcome = format!(
             "\n{} No config file found.\n\n  Run {} to create one at:\n  {}\n",
             "Welcome to repo-radar!".green().bold(),
             "repo-radar config init".cyan().bold(),
             xdg_path.display()
         );
+        if flags.wants_stdout() {
+            eprintln!("{welcome}");
+        } else {
+            println!("{welcome}");
+        }
         return Ok(());
     }
 
@@ -205,7 +289,10 @@ async fn handle_scan(
             config.cache.rate_limit_threshold,
         )
         .into_diagnostic()?;
-        FilterAdapter::GitHubMetadata(Box::new(gh_filter))
+        FilterAdapter::Hybrid {
+            github: Box::new(gh_filter),
+            passthrough: PassThroughFilter,
+        }
     } else {
         FilterAdapter::Noop(NoopFilter)
     };
@@ -220,52 +307,72 @@ async fn handle_scan(
         AnalyzerAdapter::Noop(NoopAnalyzer)
     };
 
-    // CrossRef: GitHub if username configured, otherwise Noop
+    // CrossRef: GitHub if username configured, otherwise manual own_projects or Noop
     let crossref = if let Some(ref username) = config.crossref.github_username {
-        let gh_crossref = GitHubCrossRef::new(
-            username.clone(),
-            config.general.github_token.as_deref(),
-        )
-        .into_diagnostic()?;
+        let gh_crossref =
+            GitHubCrossRef::new(username.clone(), config.general.github_token.as_deref())
+                .into_diagnostic()?
+                .with_extra_own(merged_own_repos(Vec::new(), &config));
         CrossRefAdapter::GitHub(Box::new(gh_crossref))
+    } else if !config.own_projects.is_empty() {
+        CrossRefAdapter::OwnProjects(OwnProjectsCrossRef::new(merged_own_repos(
+            Vec::new(),
+            &config,
+        )))
     } else {
         CrossRefAdapter::Noop(NoopCrossRef)
     };
-    let reporter = match config.reporter.format.as_str() {
-        "json" => ReporterAdapter::Json(JsonReporter::new(config.reporter.output_dir.clone())),
-        "console" => ReporterAdapter::Console(ConsoleReporter::new()),
-        // "markdown" and any unrecognized format default to Markdown
-        _ => ReporterAdapter::Markdown(MarkdownReporter::new(config.reporter.output_dir.clone())),
+    let reporter = if flags.wants_stdout() {
+        ReporterAdapter::Noop(repo_radar::adapters::reporter::NoopReporter)
+    } else {
+        match config.reporter.format.as_str() {
+            "json" => ReporterAdapter::Json(JsonReporter::new(config.reporter.output_dir.clone())),
+            "console" => ReporterAdapter::Console(ConsoleReporter::new()),
+            // "markdown" and any unrecognized format default to Markdown
+            _ => {
+                ReporterAdapter::Markdown(MarkdownReporter::new(config.reporter.output_dir.clone()))
+            }
+        }
     };
 
     // Categorizer: always use keyword-based categorizer
     let categorizer = CategorizerAdapter::Keyword(KeywordCategorizer::new());
 
     // Fetch own repos for semantic scoring (best-effort — empty vec if unavailable)
-    let own_repos = match &crossref {
+    let discovered = match &crossref {
         CrossRefAdapter::GitHub(gh) => gh.fetch_own_repos_summary().await.unwrap_or_default(),
-        CrossRefAdapter::Noop(_) => vec![],
+        CrossRefAdapter::OwnProjects(_) | CrossRefAdapter::Noop(_) => vec![],
     };
+    let own_repos = merged_own_repos(discovered, &config);
 
-    let mut pipeline = Pipeline::new(source, filter, categorizer, analyzer, crossref, reporter, seen, None)
-        .with_analyzer_config(config.analyzer.clone())
-        .with_own_repos(own_repos);
+    let seen_before = seen.urls();
+
+    let mut pipeline = Pipeline::new(
+        source,
+        filter,
+        categorizer,
+        analyzer,
+        crossref,
+        reporter,
+        seen,
+        None,
+    )
+    .with_analyzer_config(config.analyzer.clone())
+    .with_own_repos(own_repos);
 
     let (report, results) = if accumulate {
         use repo_radar::kb_pipeline::build_kb_pipeline;
 
         let kb_pipeline = build_kb_pipeline(
             &config.kb,
-            kb_path_override,
+            kb_path_override.clone(),
             config.analyzer.repoforge_path.clone(),
             config.analyzer.timeout_secs,
         )
         .into_diagnostic()?;
 
-        let (pipeline_report, crossref_results, kb_report) = pipeline
-            .run_with_kb(&kb_pipeline)
-            .await
-            .into_diagnostic()?;
+        let (pipeline_report, crossref_results, kb_report) =
+            pipeline.run_with_kb(&kb_pipeline).await.into_diagnostic()?;
 
         println!(
             "\n{}\n{kb_report}",
@@ -277,22 +384,52 @@ async fn handle_scan(
         pipeline.run().await.into_diagnostic()?
     };
 
+    let kb_path = resolve_kb_path(&config, kb_path_override.as_deref());
+    let kb = SqliteKb::open(&kb_path).ok();
+    persist_if_possible(kb.as_ref(), &results);
+
+    let ranked = if flags.wants_stdout()
+        || flags.only_new
+        || flags.top.is_some()
+        || flags.min_score.is_some()
+    {
+        apply_bot_ranking(results.clone(), &flags, &seen_before, kb.as_ref())
+    } else {
+        results.clone()
+    };
+
     // Persist scan results for later use by `report` and `ideas` commands
     let store = repo_radar::infra::scan_store::ScanResultStore::new(
         config.general.data_dir.join("results"),
     );
-    if let Err(e) = store.save(&results) {
+    if let Err(e) = store.save(&ranked) {
         eprintln!(
             "{} Failed to cache scan results: {e}",
             "Warning:".yellow().bold()
         );
     } else {
-        info!(count = results.len(), "scan results cached");
+        info!(count = ranked.len(), "scan results cached");
     }
 
-    println!("\n{}\n{report}", "Scan complete:".green().bold());
+    if flags.wants_stdout() {
+        let format = flags.output_format(&config.reporter.format);
+        let rendered = render_stdout(&ranked, format).map_err(|e| miette::miette!("{e}"))?;
+        println!("{rendered}");
+        eprintln!("Scan complete: {report}");
+    } else {
+        println!("\n{}\n{report}", "Scan complete:".green().bold());
+    }
 
     Ok(())
+}
+
+fn persist_if_possible(
+    kb: Option<&SqliteKb>,
+    results: &[repo_radar::domain::model::CrossRefResult],
+) {
+    if let Some(kb) = kb {
+        persist_results_to_kb(kb, results);
+    }
 }
 
 async fn handle_ideas(
@@ -320,7 +457,9 @@ async fn handle_ideas(
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e == "json")
-                    && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("report-"))
+                    && path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("report-"))
                     && let Ok(meta) = path.metadata()
                     && let Ok(modified) = meta.modified()
                     && latest.as_ref().is_none_or(|(t, _)| modified > *t)
@@ -332,9 +471,7 @@ async fn handle_ideas(
 
         if let Some((_, path)) = latest {
             info!(path = %path.display(), "loading most recent scan results");
-            let content = tokio::fs::read_to_string(&path)
-                .await
-                .into_diagnostic()?;
+            let content = tokio::fs::read_to_string(&path).await.into_diagnostic()?;
             serde_json::from_str(&content).into_diagnostic()?
         } else {
             eprintln!(
@@ -355,7 +492,10 @@ async fn handle_ideas(
         path.to_path_buf()
     } else {
         let timestamp = chrono::Utc::now().timestamp();
-        config.reporter.output_dir.join(format!("ideas-{timestamp}.json"))
+        config
+            .reporter
+            .output_dir
+            .join(format!("ideas-{timestamp}.json"))
     };
 
     if let Some(parent) = output_path.parent() {
@@ -363,7 +503,9 @@ async fn handle_ideas(
     }
 
     let json = serde_json::to_string_pretty(&idea_report).into_diagnostic()?;
-    tokio::fs::write(&output_path, &json).await.into_diagnostic()?;
+    tokio::fs::write(&output_path, &json)
+        .await
+        .into_diagnostic()?;
 
     println!(
         "{} {} ideas extracted from {} repos, targeting {} of your repos",
@@ -404,11 +546,7 @@ async fn handle_ideas(
                 );
             }
             if !idea.relevant_tech.is_empty() {
-                println!(
-                    "  {} {}",
-                    "Tech:".dimmed(),
-                    idea.relevant_tech.join(", ")
-                );
+                println!("  {} {}", "Tech:".dimmed(), idea.relevant_tech.join(", "));
             }
         }
         println!("\n{:=<80}", "".bold());
@@ -482,7 +620,10 @@ async fn handle_serve(
     // Pre-load the most recent scan results so the dashboard shows data on startup
     let cached_results = match scan_store.load_latest() {
         Ok(Some(results)) => {
-            info!(count = results.len(), "loaded cached scan results for dashboard");
+            info!(
+                count = results.len(),
+                "loaded cached scan results for dashboard"
+            );
             Some(results)
         }
         Ok(None) => {
@@ -508,12 +649,11 @@ async fn handle_serve(
 
     let app = web::router(state);
     let addr = format!("{host}:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await.into_diagnostic()?;
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .into_diagnostic()?;
 
-    println!(
-        "{} Listening on http://{addr}",
-        "Serve:".green().bold()
-    );
+    println!("{} Listening on http://{addr}", "Serve:".green().bold());
 
     axum::serve(listener, app).await.into_diagnostic()?;
 
@@ -705,9 +845,9 @@ async fn handle_compare(
             analysis
         } else {
             let id = format!("{}/{}", ctx.owner, ctx.repo_name);
-            kb.get(&id)
-                .into_diagnostic()?
-                .ok_or_else(|| miette::miette!("source repo {id} not found in KB after cache check"))?
+            kb.get(&id).into_diagnostic()?.ok_or_else(|| {
+                miette::miette!("source repo {id} not found in KB after cache check")
+            })?
         }
     };
 
@@ -716,7 +856,9 @@ async fn handle_compare(
         // Detect GitHub URL or owner/repo shorthand vs local path
         let is_github = target.starts_with("https://")
             || target.starts_with("http://")
-            || (target.contains('/') && !target.contains(std::path::MAIN_SEPARATOR) && !std::path::Path::new(target).exists());
+            || (target.contains('/')
+                && !target.contains(std::path::MAIN_SEPARATOR)
+                && !std::path::Path::new(target).exists());
 
         if is_github {
             let ctx = fetcher
@@ -746,9 +888,9 @@ async fn handle_compare(
                 analysis
             } else {
                 let id = format!("{}/{}", ctx.owner, ctx.repo_name);
-                kb.get(&id)
-                    .into_diagnostic()?
-                    .ok_or_else(|| miette::miette!("target repo {id} not found in KB after cache check"))?
+                kb.get(&id).into_diagnostic()?.ok_or_else(|| {
+                    miette::miette!("target repo {id} not found in KB after cache check")
+                })?
             }
         } else {
             // Local path
@@ -820,9 +962,9 @@ async fn handle_compare(
                 kb.upsert(&analysis).into_diagnostic()?;
                 analysis
             } else {
-                kb.get(&id)
-                    .into_diagnostic()?
-                    .ok_or_else(|| miette::miette!("target repo {id} not found in KB after cache check"))?
+                kb.get(&id).into_diagnostic()?.ok_or_else(|| {
+                    miette::miette!("target repo {id} not found in KB after cache check")
+                })?
             }
         }
     };
@@ -833,10 +975,7 @@ async fn handle_compare(
         .await
         .into_diagnostic()?;
 
-    let mut markdown = format!(
-        "# Ideas: {} → {}\n\n",
-        result.source_id, result.target_id
-    );
+    let mut markdown = format!("# Ideas: {} → {}\n\n", result.source_id, result.target_id);
 
     for idea in &result.ideas {
         markdown.push_str(&format!(
@@ -849,9 +988,10 @@ async fn handle_compare(
 
     if let Some(out_path) = output {
         if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await.into_diagnostic()?;
-            }
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await.into_diagnostic()?;
+        }
         tokio::fs::write(out_path, &markdown)
             .await
             .into_diagnostic()?;
@@ -865,69 +1005,156 @@ async fn handle_compare(
     Ok(())
 }
 
-/// Build a `SourceAdapter` from config, supporting both `[[feeds]]` (legacy)
-/// and `[[sources]]` (new multi-source).
-fn build_source(
-    config: &repo_radar::config::AppConfig,
-    client: &reqwest::Client,
-) -> SourceAdapter {
-    let mut adapters: Vec<SourceAdapter> = Vec::new();
+async fn handle_ingest(
+    config_path_override: Option<&std::path::Path>,
+    source_label: &str,
+    input: &str,
+    kb_path_override: Option<std::path::PathBuf>,
+    flags: BotFlags,
+) -> Result<()> {
+    let config = load_config(config_path_override).into_diagnostic()?;
+    info!(source = source_label, "ingest started");
 
-    // Legacy [[feeds]] → RSS sources (backward compat)
-    if !config.feeds.is_empty() {
-        adapters.push(SourceAdapter::Rss(RssSource::new(
-            config.feeds.clone(),
-            client.clone(),
-        )));
-    }
+    let raw = if input == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .into_diagnostic()?;
+        buf
+    } else {
+        tokio::fs::read_to_string(input).await.into_diagnostic()?
+    };
 
-    // New [[sources]] entries
-    for source_cfg in &config.sources {
-        match source_cfg {
-            SourceConfig::Rss { url, name } => {
-                let feed = repo_radar::config::FeedConfig {
-                    url: url.clone(),
-                    name: name.clone(),
-                    limit: None,
-                };
-                adapters.push(SourceAdapter::Rss(RssSource::new(
-                    vec![feed],
-                    client.clone(),
-                )));
-            }
-            SourceConfig::GitHubTrending { language, since } => {
-                adapters.push(SourceAdapter::GitHubTrending(GitHubTrendingSource::new(
-                    language.clone(),
-                    since.clone(),
-                    client.clone(),
-                )));
-            }
-            SourceConfig::HackerNews { limit } => {
-                adapters.push(SourceAdapter::HackerNews(HackerNewsSource::new(
-                    *limit,
-                    client.clone(),
-                )));
-            }
-            SourceConfig::Reddit { subreddits, limit } => {
-                adapters.push(SourceAdapter::Reddit(RedditSource::new(
-                    subreddits.clone(),
-                    *limit,
-                    client.clone(),
-                )));
-            }
-            SourceConfig::GitHubSkills { limit } => {
-                adapters.push(SourceAdapter::GitHubSkills(GitHubSkillsSource::new(
-                    client.clone(),
-                    config.general.github_token.clone(),
-                    *limit,
-                )));
-            }
+    let entries = parse_ingest_input(&raw, source_label).into_diagnostic()?;
+    info!(count = entries.len(), "ingest entries parsed");
+
+    let seen_path = config.general.data_dir.join("seen.json");
+    let seen = SeenStore::load(&seen_path).into_diagnostic()?;
+    let seen_before = seen.urls();
+
+    let filter = if config.general.github_token.is_some() {
+        let cache_dir = config
+            .cache
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| config.general.data_dir.join("cache"));
+        let cache_path = cache_dir.join("repo_metadata.json");
+        let cache_ttl = std::time::Duration::from_secs(config.cache.ttl_secs);
+        let repo_cache = RepoCache::load(&cache_path, cache_ttl).into_diagnostic()?;
+        let gh_filter = GitHubMetadataFilter::new(
+            config.filter.clone(),
+            config.general.github_token.as_deref(),
+            Some(repo_cache),
+            config.cache.rate_limit_threshold,
+        )
+        .into_diagnostic()?;
+        FilterAdapter::Hybrid {
+            github: Box::new(gh_filter),
+            passthrough: PassThroughFilter,
         }
+    } else {
+        FilterAdapter::PassThrough(PassThroughFilter)
+    };
+
+    let analyzer = AnalyzerAdapter::Noop(NoopAnalyzer);
+    let crossref = if let Some(ref username) = config.crossref.github_username {
+        let gh_crossref =
+            GitHubCrossRef::new(username.clone(), config.general.github_token.as_deref())
+                .into_diagnostic()?
+                .with_extra_own(merged_own_repos(Vec::new(), &config));
+        CrossRefAdapter::GitHub(Box::new(gh_crossref))
+    } else if !config.own_projects.is_empty() {
+        CrossRefAdapter::OwnProjects(OwnProjectsCrossRef::new(merged_own_repos(
+            Vec::new(),
+            &config,
+        )))
+    } else {
+        CrossRefAdapter::Noop(NoopCrossRef)
+    };
+
+    let discovered = match &crossref {
+        CrossRefAdapter::GitHub(gh) => gh.fetch_own_repos_summary().await.unwrap_or_default(),
+        CrossRefAdapter::OwnProjects(_) | CrossRefAdapter::Noop(_) => vec![],
+    };
+    let own_repos = merged_own_repos(discovered, &config);
+
+    let reporter = ReporterAdapter::Noop(repo_radar::adapters::reporter::NoopReporter);
+    let categorizer = CategorizerAdapter::Keyword(KeywordCategorizer::new());
+    let source = ingest_source(entries, source_label);
+
+    // Ingest is a collector path: keep every enriched candidate instead of
+    // applying the scan-time deep-analysis top-N cutoff.
+    let mut ingest_analyzer = config.analyzer.clone();
+    ingest_analyzer.deep_analysis_top_n = 0;
+
+    let mut pipeline = Pipeline::new(
+        source,
+        filter,
+        categorizer,
+        analyzer,
+        crossref,
+        reporter,
+        seen,
+        None,
+    )
+    .with_analyzer_config(ingest_analyzer)
+    .with_own_repos(own_repos);
+
+    let (report, results) = pipeline.run().await.into_diagnostic()?;
+
+    let kb_path = resolve_kb_path(&config, kb_path_override.as_deref());
+    let kb = SqliteKb::open(&kb_path).into_diagnostic()?;
+    persist_results_to_kb(&kb, &results);
+
+    let ranked = apply_bot_ranking(results, &flags, &seen_before, Some(&kb));
+
+    if flags.wants_stdout() || flags.format.is_none() {
+        let format = flags.output_format("json");
+        let rendered = render_stdout(&ranked, format).map_err(|e| miette::miette!("{e}"))?;
+        println!("{rendered}");
+        eprintln!("Ingest complete: {report}");
     }
 
-    match adapters.len() {
-        0 => SourceAdapter::Noop(NoopSource),
-        1 => adapters.into_iter().next().expect("len checked == 1"),
-        _ => SourceAdapter::Multi(MultiSource::new(adapters)),
+    Ok(())
+}
+
+fn handle_feedback(
+    config_path_override: Option<&std::path::Path>,
+    url: &str,
+    useful: bool,
+    ignore: bool,
+    note: Option<&str>,
+    kb_path_override: Option<std::path::PathBuf>,
+) -> Result<()> {
+    if useful == ignore {
+        return Err(miette::miette!(
+            "feedback requires exactly one of --useful or --ignore"
+        ));
     }
+
+    let config = load_config(config_path_override).into_diagnostic()?;
+    let kb_path = resolve_kb_path(&config, kb_path_override.as_deref());
+    let kb = SqliteKb::open(&kb_path).into_diagnostic()?;
+
+    let verdict = if useful {
+        FeedbackVerdict::Useful
+    } else {
+        FeedbackVerdict::Ignore
+    };
+
+    let (topics, source_name) = kb
+        .lookup_candidate_signals(url)
+        .unwrap_or_else(|_| (Vec::new(), None));
+
+    let record = kb
+        .record_feedback(url, verdict, note, &topics, source_name.as_deref())
+        .into_diagnostic()?;
+
+    println!(
+        "Recorded {} feedback for {}",
+        record.verdict.as_str(),
+        record.url
+    );
+    Ok(())
 }

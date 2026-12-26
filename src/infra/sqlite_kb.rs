@@ -3,8 +3,12 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
-use crate::domain::model::{KbAnalysis, KbAnalysisStatus};
+use crate::domain::feedback::{
+    FeedbackRecord, FeedbackVerdict, ScoreWeights, WEIGHT_NEUTRAL, adjust_weight,
+};
+use crate::domain::model::{KbAnalysis, KbAnalysisStatus, RepoCandidate};
 use crate::infra::error::KbError;
+use crate::infra::url_norm::normalize_repo_url;
 
 /// SQLite-backed persistence for the knowledge base.
 ///
@@ -18,8 +22,12 @@ impl SqliteKb {
     /// Open (or create) the SQLite database at `path`, run schema migrations,
     /// and return a ready-to-use `SqliteKb`.
     pub fn open(path: &std::path::Path) -> Result<Self, KbError> {
-        let conn =
-            Connection::open(path).map_err(|e| KbError::Sqlite(e.to_string()))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| KbError::Sqlite(e.to_string()))?;
+        }
+        let conn = Connection::open(path).map_err(|e| KbError::Sqlite(e.to_string()))?;
         run_migrations(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -48,10 +56,8 @@ impl SqliteKb {
 
         let techniques_json =
             serde_json::to_string(&analysis.techniques).unwrap_or_else(|_| "[]".into());
-        let steal_json =
-            serde_json::to_string(&analysis.steal).unwrap_or_else(|_| "[]".into());
-        let topics_json =
-            serde_json::to_string(&analysis.topics).unwrap_or_else(|_| "[]".into());
+        let steal_json = serde_json::to_string(&analysis.steal).unwrap_or_else(|_| "[]".into());
+        let topics_json = serde_json::to_string(&analysis.topics).unwrap_or_else(|_| "[]".into());
         let status_str = match analysis.status {
             KbAnalysisStatus::Complete => "complete",
             KbAnalysisStatus::ParseFailed => "parse_failed",
@@ -109,11 +115,9 @@ impl SqliteKb {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
 
         let stored: Option<Option<String>> = conn
-            .query_row(
-                "SELECT pushed_at FROM repos WHERE id = ?1",
-                [&id],
-                |row| row.get(0),
-            )
+            .query_row("SELECT pushed_at FROM repos WHERE id = ?1", [&id], |row| {
+                row.get(0)
+            })
             .ok();
 
         match stored {
@@ -181,6 +185,184 @@ impl SqliteKb {
             Err(e) => Err(KbError::Sqlite(e.to_string())),
         }
     }
+
+    /// Persist a user/bot verdict and gently adjust topic/source weights.
+    pub fn record_feedback(
+        &self,
+        url: &str,
+        verdict: FeedbackVerdict,
+        note: Option<&str>,
+        topics: &[String],
+        source_name: Option<&str>,
+    ) -> Result<FeedbackRecord, KbError> {
+        let normalized = normalize_repo_url(url).unwrap_or_else(|| url.trim().to_string());
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let now = Utc::now().to_rfc3339();
+        let topics_json = serde_json::to_string(topics).unwrap_or_else(|_| "[]".into());
+
+        conn.execute(
+            "INSERT INTO feedback (url, verdict, note, topics, source_name, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(url) DO UPDATE SET
+                verdict = excluded.verdict,
+                note = excluded.note,
+                topics = excluded.topics,
+                source_name = excluded.source_name,
+                created_at = excluded.created_at",
+            rusqlite::params![
+                normalized,
+                verdict.as_str(),
+                note,
+                topics_json,
+                source_name,
+                now
+            ],
+        )
+        .map_err(|e| KbError::Sqlite(e.to_string()))?;
+
+        for topic in topics {
+            bump_weight(&conn, "topic", topic, verdict)?;
+        }
+        if let Some(source) = source_name.filter(|s| !s.is_empty()) {
+            bump_weight(&conn, "source", source, verdict)?;
+        }
+
+        Ok(FeedbackRecord {
+            url: normalized,
+            verdict,
+            note: note.map(str::to_string),
+            topics: topics.to_vec(),
+            source_name: source_name.map(str::to_string),
+        })
+    }
+
+    /// Return true when the URL was marked `--ignore`.
+    pub fn is_ignored(&self, url: &str) -> Result<bool, KbError> {
+        let normalized = normalize_repo_url(url).unwrap_or_else(|| url.trim().to_string());
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let verdict: Option<String> = conn
+            .query_row(
+                "SELECT verdict FROM feedback WHERE url = ?1",
+                [&normalized],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(verdict.as_deref() == Some("ignore"))
+    }
+
+    /// Load every ignored URL.
+    pub fn ignored_urls(&self) -> Result<Vec<String>, KbError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare("SELECT url FROM feedback WHERE verdict = 'ignore'")
+            .map_err(|e| KbError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| KbError::Sqlite(e.to_string()))?;
+        let mut urls = Vec::new();
+        for row in rows {
+            urls.push(row.map_err(|e| KbError::Sqlite(e.to_string()))?);
+        }
+        Ok(urls)
+    }
+
+    /// Load learned topic and source weights.
+    pub fn load_weights(&self) -> Result<ScoreWeights, KbError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        Ok(ScoreWeights {
+            topics: load_weight_kind(&conn, "topic")?,
+            sources: load_weight_kind(&conn, "source")?,
+        })
+    }
+
+    /// Look up stored topics/source for a previously persisted candidate URL.
+    pub fn lookup_candidate_signals(
+        &self,
+        url: &str,
+    ) -> Result<(Vec<String>, Option<String>), KbError> {
+        let normalized = normalize_repo_url(url).unwrap_or_else(|| url.trim().to_string());
+        if let Some((owner, repo)) =
+            crate::infra::url_norm::github_owner_repo(&url::Url::parse(&normalized).unwrap_or_else(
+                |_| url::Url::parse("https://example.invalid/").expect("static URL"),
+            ))
+        {
+            let id = format!("{owner}/{repo}");
+            if let Some(analysis) = self.get(&id)? {
+                return Ok((analysis.topics, None));
+            }
+        }
+        let _ = normalized;
+        Ok((Vec::new(), None))
+    }
+
+    /// Persist scan/ingest candidates as metadata-only KB rows (no LLM).
+    pub fn persist_candidate(&self, candidate: &RepoCandidate) -> Result<(), KbError> {
+        let analysis = KbAnalysis {
+            owner: candidate.owner.clone(),
+            repo_name: candidate.repo_name.clone(),
+            url: candidate.entry.repo_url.to_string(),
+            stars: candidate.stars,
+            language: candidate.language.clone(),
+            topics: candidate.topics.clone(),
+            pushed_at: candidate.pushed_at,
+            first_seen_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            analyzed_at: None,
+            status: KbAnalysisStatus::Complete,
+            what: candidate
+                .entry
+                .description
+                .clone()
+                .unwrap_or_else(|| candidate.entry.title.clone()),
+            problem: String::new(),
+            architecture: String::new(),
+            techniques: Vec::new(),
+            steal: Vec::new(),
+            uniqueness: String::new(),
+            raw_llm_response: None,
+            is_own: false,
+        };
+        self.upsert(&analysis)
+    }
+}
+
+fn bump_weight(
+    conn: &Connection,
+    kind: &str,
+    key: &str,
+    verdict: FeedbackVerdict,
+) -> Result<(), KbError> {
+    let current: f64 = conn
+        .query_row(
+            "SELECT weight FROM score_weights WHERE kind = ?1 AND key = ?2",
+            rusqlite::params![kind, key.to_ascii_lowercase()],
+            |row| row.get(0),
+        )
+        .unwrap_or(WEIGHT_NEUTRAL);
+    let next = adjust_weight(current, verdict);
+    conn.execute(
+        "INSERT INTO score_weights (kind, key, weight) VALUES (?1, ?2, ?3)
+         ON CONFLICT(kind, key) DO UPDATE SET weight = excluded.weight",
+        rusqlite::params![kind, key.to_ascii_lowercase(), next],
+    )
+    .map_err(|e| KbError::Sqlite(e.to_string()))?;
+    Ok(())
+}
+
+fn load_weight_kind(conn: &Connection, kind: &str) -> Result<Vec<(String, f64)>, KbError> {
+    let mut stmt = conn
+        .prepare("SELECT key, weight FROM score_weights WHERE kind = ?1")
+        .map_err(|e| KbError::Sqlite(e.to_string()))?;
+    let rows = stmt
+        .query_map([kind], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(|e| KbError::Sqlite(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| KbError::Sqlite(e.to_string()))?);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -249,11 +431,28 @@ fn run_migrations(conn: &Connection) -> Result<(), KbError> {
         .unwrap_or(0)
         > 0;
     if !has_is_own {
-        conn.execute_batch(
-            "ALTER TABLE repos ADD COLUMN is_own INTEGER NOT NULL DEFAULT 0",
-        )
-        .map_err(|e| KbError::Sqlite(e.to_string()))?;
+        conn.execute_batch("ALTER TABLE repos ADD COLUMN is_own INTEGER NOT NULL DEFAULT 0")
+            .map_err(|e| KbError::Sqlite(e.to_string()))?;
     }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS feedback (
+            url         TEXT PRIMARY KEY,
+            verdict     TEXT NOT NULL,
+            note        TEXT,
+            topics      TEXT NOT NULL DEFAULT '[]',
+            source_name TEXT,
+            created_at  TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS score_weights (
+            kind   TEXT NOT NULL,
+            key    TEXT NOT NULL,
+            weight REAL NOT NULL,
+            PRIMARY KEY (kind, key)
+        );",
+    )
+    .map_err(|e| KbError::Sqlite(e.to_string()))?;
 
     Ok(())
 }
@@ -286,12 +485,9 @@ fn row_to_kb_analysis(row: &rusqlite::Row<'_>) -> rusqlite::Result<KbAnalysis> {
 
     let _ = id; // composite key derived from owner/repo_name
 
-    let topics: Vec<String> =
-        serde_json::from_str(&topics_json).unwrap_or_default();
-    let techniques: Vec<String> =
-        serde_json::from_str(&techniques_json).unwrap_or_default();
-    let steal: Vec<String> =
-        serde_json::from_str(&steal_json).unwrap_or_default();
+    let topics: Vec<String> = serde_json::from_str(&topics_json).unwrap_or_default();
+    let techniques: Vec<String> = serde_json::from_str(&techniques_json).unwrap_or_default();
+    let steal: Vec<String> = serde_json::from_str(&steal_json).unwrap_or_default();
 
     let pushed_at = pushed_at_str.and_then(|s| s.parse::<DateTime<Utc>>().ok());
     let first_seen_at = first_seen_at_str
@@ -421,9 +617,11 @@ mod tests {
 
         let conn = kb.conn.lock().unwrap();
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM repos WHERE id = 'owner/repo'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM repos WHERE id = 'owner/repo'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(count, 1, "upsert must not create duplicate rows");
     }
@@ -475,7 +673,8 @@ mod tests {
     #[test]
     fn search_returns_matching_results() {
         let kb = in_memory_kb();
-        kb.upsert(&sample_analysis("owner", "repo-a")).expect("upsert a");
+        kb.upsert(&sample_analysis("owner", "repo-a"))
+            .expect("upsert a");
         let mut b = sample_analysis("owner", "repo-b");
         b.what = "A database migration tool".into();
         b.problem = "Schema evolution is painful".into();
@@ -489,7 +688,8 @@ mod tests {
     #[test]
     fn search_returns_empty_on_no_match() {
         let kb = in_memory_kb();
-        kb.upsert(&sample_analysis("owner", "repo")).expect("upsert");
+        kb.upsert(&sample_analysis("owner", "repo"))
+            .expect("upsert");
         let results = kb.search("xyznonexistent").expect("search");
         assert!(results.is_empty());
     }
@@ -497,9 +697,12 @@ mod tests {
     #[test]
     fn search_sanitizes_special_chars() {
         let kb = in_memory_kb();
-        kb.upsert(&sample_analysis("owner", "repo")).expect("upsert");
+        kb.upsert(&sample_analysis("owner", "repo"))
+            .expect("upsert");
         // These would crash FTS5 without sanitization
-        let results = kb.search("fast AND pipeline").expect("search with operators");
+        let results = kb
+            .search("fast AND pipeline")
+            .expect("search with operators");
         // Should not panic; we just verify it runs cleanly
         let _ = results;
     }
@@ -611,7 +814,8 @@ mod tests {
     #[test]
     fn kb_fts_special_chars_dont_crash() {
         let kb = in_memory_kb();
-        kb.upsert(&sample_analysis("acme", "any-repo")).expect("upsert");
+        kb.upsert(&sample_analysis("acme", "any-repo"))
+            .expect("upsert");
 
         // FTS5 boolean operators without sanitization would panic
         let results = kb.search("rust AND cli OR").expect("should not panic");
@@ -644,10 +848,89 @@ mod tests {
         analysis.is_own = true;
 
         kb.upsert(&analysis).unwrap();
-        let retrieved = kb
-            .get("local/my-project")
-            .unwrap()
-            .expect("should exist");
+        let retrieved = kb.get("local/my-project").unwrap().expect("should exist");
         assert!(retrieved.is_own, "is_own should be true after round-trip");
+    }
+
+    #[test]
+    fn feedback_migration_upgrades_legacy_db_without_feedback_tables() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE repos (
+                    id TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    repo_name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    stars INTEGER NOT NULL DEFAULT 0,
+                    language TEXT,
+                    topics TEXT NOT NULL DEFAULT '[]',
+                    pushed_at TEXT,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    analyzed_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    what TEXT NOT NULL DEFAULT '',
+                    problem TEXT NOT NULL DEFAULT '',
+                    architecture TEXT NOT NULL DEFAULT '',
+                    techniques TEXT NOT NULL DEFAULT '[]',
+                    steal TEXT NOT NULL DEFAULT '[]',
+                    uniqueness TEXT NOT NULL DEFAULT '',
+                    raw_llm_response TEXT
+                );",
+            )
+            .unwrap();
+        }
+
+        let kb = SqliteKb::open(&path).expect("legacy db must migrate");
+        kb.record_feedback(
+            "https://github.com/owner/noisy",
+            FeedbackVerdict::Ignore,
+            Some("spam"),
+            &["crypto".into()],
+            Some("reddit"),
+        )
+        .unwrap();
+        assert!(kb.is_ignored("https://github.com/owner/noisy").unwrap());
+        let weights = kb.load_weights().unwrap();
+        assert!(
+            weights
+                .topics
+                .iter()
+                .any(|(k, w)| k == "crypto" && *w < 1.0)
+        );
+        assert!(
+            weights
+                .sources
+                .iter()
+                .any(|(k, w)| k == "reddit" && *w < 1.0)
+        );
+    }
+
+    #[test]
+    fn useful_feedback_boosts_weights_within_bounds() {
+        let kb = in_memory_kb();
+        for _ in 0..40 {
+            kb.record_feedback(
+                "https://github.com/owner/good",
+                FeedbackVerdict::Useful,
+                None,
+                &["cli".into()],
+                Some("hackernews"),
+            )
+            .unwrap();
+        }
+        let weights = kb.load_weights().unwrap();
+        let topic_w = weights
+            .topics
+            .iter()
+            .find(|(k, _)| k == "cli")
+            .map(|(_, w)| *w)
+            .unwrap();
+        assert!(topic_w <= crate::domain::feedback::WEIGHT_MAX);
+        assert!(topic_w >= crate::domain::feedback::WEIGHT_MIN);
+        assert!(!kb.is_ignored("https://github.com/owner/good").unwrap());
     }
 }

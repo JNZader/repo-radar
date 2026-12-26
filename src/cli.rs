@@ -42,6 +42,83 @@ pub enum Command {
         /// Path to the knowledge base SQLite file (overrides config `kb.db_path`).
         #[arg(long)]
         kb_path: Option<PathBuf>,
+
+        /// Keep only unseen items (and drop URLs dismissed via feedback).
+        #[arg(long)]
+        only_new: bool,
+
+        /// Return at most the top N scored items.
+        #[arg(long)]
+        top: Option<usize>,
+
+        /// Drop items below this relevance score threshold.
+        #[arg(long)]
+        min_score: Option<f64>,
+
+        /// Output format for ranked results (`json`, `markdown`, `console`).
+        #[arg(long)]
+        format: Option<String>,
+
+        /// Print filtered, ranked output to stdout (logs go to stderr).
+        #[arg(long)]
+        stdout: bool,
+    },
+
+    /// Ingest external/social URLs through the same discovery pipeline.
+    Ingest {
+        /// Source label recorded on ingested items (e.g. `x-social`).
+        #[arg(long)]
+        source: String,
+
+        /// Path to newline-delimited URLs or a JSON array. Use `-` for stdin.
+        #[arg(long, default_value = "-")]
+        input: String,
+
+        /// Path to the knowledge base SQLite file (overrides config `kb.db_path`).
+        #[arg(long)]
+        kb_path: Option<PathBuf>,
+
+        /// Keep only unseen items (and drop URLs dismissed via feedback).
+        #[arg(long)]
+        only_new: bool,
+
+        /// Return at most the top N scored items.
+        #[arg(long)]
+        top: Option<usize>,
+
+        /// Drop items below this relevance score threshold.
+        #[arg(long)]
+        min_score: Option<f64>,
+
+        /// Output format for ranked results (`json`, `markdown`, `console`).
+        #[arg(long)]
+        format: Option<String>,
+
+        /// Print filtered, ranked output to stdout (logs go to stderr).
+        #[arg(long)]
+        stdout: bool,
+    },
+
+    /// Record whether a discovered URL was useful or should be ignored.
+    Feedback {
+        /// Repository URL to score.
+        url: String,
+
+        /// Mark the item as useful (boosts related topic/source weights).
+        #[arg(long, conflicts_with = "ignore")]
+        useful: bool,
+
+        /// Mark the item as ignored (suppresses it from future ranked output).
+        #[arg(long, conflicts_with = "useful")]
+        ignore: bool,
+
+        /// Optional free-text note stored with the verdict.
+        #[arg(long)]
+        note: Option<String>,
+
+        /// Path to the knowledge base SQLite file (overrides config `kb.db_path`).
+        #[arg(long)]
+        kb_path: Option<PathBuf>,
     },
 
     /// Generate reports from cached results.
