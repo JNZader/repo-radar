@@ -273,7 +273,7 @@ limit = 10
 [[sources]]
 type = "github_search"
 created_within_days = 7
-monday_created_within_days = 14   # se usa los lunes en lugar de created_within_days
+monday_created_within_days = 14   # los lunes suma (14-7)=7 días a cada ventana de query
 min_stars = 10
 min_forks = 0
 require_license = true
@@ -281,29 +281,48 @@ exclude_forks = true
 exclude_archived = true
 limit = 20                        # resultados por query
 
+# GitHub search rechaza OR entre calificadores (`topic:mcp OR topic:foo` → HTTP 422)
+# y no devuelve hits si se mezcla texto con `topic:` mediante OR. Usá un topic
+# por query, o términos de texto con `in:name,description,topics`.
 [[sources.queries]]
 name = "agents"
-query = "ai agent OR llm-agent OR topic:ai-agents"
+query = "topic:ai-agents"
 
 [[sources.queries]]
 name = "mcp"
-query = "topic:mcp OR \"model context protocol\""
+query = "topic:mcp"
+
+[[sources.queries]]
+name = "mcp-protocol"
+query = "topic:model-context-protocol"
+
+[[sources.queries]]
+name = "mcp-text"
+query = "\"model context protocol\" in:name,description,topics"
 
 [[sources.queries]]
 name = "local-llms"
-query = "topic:ollama OR topic:llama-cpp OR \"local llm\""
+query = "topic:ollama"
+
+[[sources.queries]]
+name = "llama-cpp"
+query = "topic:llama-cpp"
 
 [[sources.queries]]
 name = "agro-gis"
-query = "topic:gis OR topic:agriculture OR topic:geospatial"
+query = "topic:gis"
+
+[[sources.queries]]
+name = "agriculture"
+query = "topic:agriculture"
 
 [[sources.queries]]
 name = "timeseries-iot"
-query = "topic:iot OR topic:time-series OR topic:mqtt"
+query = "topic:iot"
 
 [[sources.queries]]
 name = "devtools"
-query = "topic:cli OR topic:developer-tools"
+query = "topic:developer-tools"
 
 # Proyectos propios manuales (privados, en GitLab o locales). Se fusionan con
 # los repos públicos de GitHub descubiertos por la API; las entradas de config
@@ -322,7 +341,7 @@ weight = 1.2
 - `[[feeds]]` es la sintaxis legada solo-RSS y sigue soportada. `[[sources]]` es la sintaxis preferida para tipos de fuente mixtos. Ambas pueden convivir en un mismo archivo.
 - Los valores de config se validan al cargar: URLs de feed/fuente inválidas, formatos de reporter desconocidos, timeouts y tamaños de batch fuera de rango, y niveles de log desconocidos se reportan todos juntos. Los tokens de GitHub sospechosos o de placeholder generan una advertencia.
 - `REPO_RADAR_GITHUB_USERNAME` y `REPO_RADAR_GITHUB_TOKEN` se pueden omitir si la CLI de GitHub (`gh`) está instalada y autenticada — repo-radar recurre a `gh auth token` y `gh api user` para resolverlos.
-- `github_search` se autentica con `GITHUB_TOKEN` o `GH_TOKEN`, después con el token ya resuelto de repo-radar, y por último con `gh auth token`. Ante rate limit espera `X-RateLimit-Reset` si el reset es pronto; si no, registra la fuente en `sources_failed`.
+- `github_search` se autentica con `GITHUB_TOKEN` o `GH_TOKEN`, después con el token ya resuelto de repo-radar, y por último con `gh auth token`. Ante rate limit espera `X-RateLimit-Reset` si el reset es pronto; si no, registra la fuente en `sources_failed`. Las ventanas de creación usan fechas UTC y `created:>DATE`, así que el día límite queda fuera. Los lunes se suman `monday_created_within_days - created_within_days` días extra a la ventana por defecto y a cualquier `created_within_days` por query. No unas calificadores con `OR`; GitHub rechaza esas queries.
 - Las fuentes RSS/Atom siguen usando URLs de GitHub en el `<link>` de cada entrada. Si ese enlace no es un repositorio, repo-radar también extrae URLs `github.com/OWNER/REPO` de la descripción o el contenido.
 - Los scans cacheados en `data_dir/results/*.json` ahora incluyen `sources_ok` y `sources_failed` (nombre de fuente, tipo de error, status HTTP, mensaje, timestamp). Los archivos viejos sin esos campos se siguen leyendo.
 - El pipeline de KB corre automáticamente cuando `[kb] enabled = true`, o de forma ad hoc con `repo-radar scan --accumulate`.

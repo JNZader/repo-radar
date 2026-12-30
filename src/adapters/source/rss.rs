@@ -175,7 +175,8 @@ fn extract_github_url(links: &[feed_rs::model::Link]) -> Option<Url> {
             && let Ok(url) = Url::parse(&link.href)
             && is_github_repo_url(&url)
         {
-            return Some(canonicalize_github_repo_url(url));
+            // Keep the original link so release tags stay distinct identities.
+            return Some(url);
         }
     }
 
@@ -184,7 +185,7 @@ fn extract_github_url(links: &[feed_rs::model::Link]) -> Option<Url> {
         if let Ok(url) = Url::parse(&link.href)
             && is_github_repo_url(&url)
         {
-            return Some(canonicalize_github_repo_url(url));
+            return Some(url);
         }
     }
 
@@ -194,11 +195,6 @@ fn extract_github_url(links: &[feed_rs::model::Link]) -> Option<Url> {
 /// Check if a URL points to a GitHub repository (github.com/owner/repo).
 fn is_github_repo_url(url: &Url) -> bool {
     github_repo_url(url).is_some()
-}
-
-/// Normalize a feed GitHub URL to `https://github.com/owner/repo` when possible.
-fn canonicalize_github_repo_url(url: Url) -> Url {
-    github_repo_url(&url).unwrap_or(url)
 }
 
 #[cfg(test)]
@@ -529,5 +525,62 @@ mod tests {
         assert!(entries.iter().all(|e| {
             e.repo_url.host_str() == Some("github.com") && e.source_name == "opensourceprojects"
         }));
+    }
+
+    #[tokio::test]
+    async fn preserves_release_tag_urls_from_link_element() {
+        let server = MockServer::start().await;
+        let fixture = include_str!("../../../tests/fixtures/github_releases.atom");
+        Mock::given(method("GET"))
+            .and(path("/releases.atom"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(fixture))
+            .mount(&server)
+            .await;
+
+        let feeds = vec![FeedConfig {
+            url: format!("{}/releases.atom", server.uri()),
+            name: Some("releases:cli/cli".into()),
+            limit: Some(10),
+        }];
+        let source = RssSource::new(feeds, reqwest::Client::new());
+        let entries = source.fetch().await.unwrap();
+        assert!(
+            entries.len() >= 3,
+            "expected one entry per release tag, got {}",
+            entries.len()
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.repo_url.as_str().contains("/releases/tag/")),
+            "release tag identity must be preserved: {:?}",
+            entries
+                .iter()
+                .map(|e| e.repo_url.as_str())
+                .collect::<Vec<_>>()
+        );
+        let unique: std::collections::HashSet<_> =
+            entries.iter().map(|e| e.repo_url.as_str()).collect();
+        assert_eq!(unique.len(), entries.len());
+        assert!(entries.iter().any(|e| {
+            e.repo_url.as_str() == "https://github.com/cli/cli/releases/tag/v2.108.0"
+        }));
+    }
+
+    #[tokio::test]
+    async fn link_element_release_url_is_not_canonicalized() {
+        let links = vec![feed_rs::model::Link {
+            href: "https://github.com/cli/cli/releases/tag/v2.108.0".into(),
+            rel: Some("alternate".into()),
+            media_type: Some("text/html".into()),
+            href_lang: None,
+            title: None,
+            length: None,
+        }];
+        let result = extract_github_url(&links).unwrap();
+        assert_eq!(
+            result.as_str(),
+            "https://github.com/cli/cli/releases/tag/v2.108.0"
+        );
     }
 }

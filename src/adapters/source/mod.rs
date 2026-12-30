@@ -125,6 +125,7 @@ impl Source for SourceAdapter {
     fn fetch_status(&self) -> SourceFetchStatus {
         match self {
             Self::Multi(s) => s.fetch_status(),
+            Self::GitHubSearch(s) => s.fetch_status(),
             other => SourceFetchStatus::single_ok(other.name()),
         }
     }
@@ -166,13 +167,26 @@ impl Source for MultiSource {
             let outcomes = futures_util::future::join_all(fetches).await;
             let mut status = SourceFetchStatus::default();
             let mut entries = Vec::new();
-            for outcome in outcomes {
+            for (source, outcome) in sources.iter().zip(outcomes) {
                 match outcome {
-                    Ok((name, batch)) => {
-                        status.sources_ok.push(name);
+                    Ok((_name, batch)) => {
+                        let child = source.fetch_status();
+                        if child.sources_ok.is_empty() && child.sources_failed.is_empty() {
+                            status.sources_ok.push(source.name().to_string());
+                        } else {
+                            status.sources_ok.extend(child.sources_ok);
+                            status.sources_failed.extend(child.sources_failed);
+                        }
                         entries.extend(batch);
                     }
-                    Err(failure) => status.sources_failed.push(failure),
+                    Err(failure) => {
+                        let child = source.fetch_status();
+                        if child.sources_failed.is_empty() {
+                            status.sources_failed.push(failure);
+                        } else {
+                            status.sources_failed.extend(child.sources_failed);
+                        }
+                    }
                 }
             }
             {

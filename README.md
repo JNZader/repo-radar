@@ -279,7 +279,7 @@ limit = 10
 [[sources]]
 type = "github_search"
 created_within_days = 7
-monday_created_within_days = 14   # used on Mondays instead of created_within_days
+monday_created_within_days = 14   # on Mondays, add (14-7)=7 days to every query window
 min_stars = 10
 min_forks = 0
 require_license = true
@@ -287,29 +287,48 @@ exclude_forks = true
 exclude_archived = true
 limit = 20                        # results per query
 
+# GitHub search rejects OR between qualifiers (`topic:mcp OR topic:foo` → HTTP 422)
+# and returns no hits when text is mixed with `topic:` via OR. Use one topic per
+# query, or text terms with `in:name,description,topics`.
 [[sources.queries]]
 name = "agents"
-query = "ai agent OR llm-agent OR topic:ai-agents"
+query = "topic:ai-agents"
 
 [[sources.queries]]
 name = "mcp"
-query = "topic:mcp OR \"model context protocol\""
+query = "topic:mcp"
+
+[[sources.queries]]
+name = "mcp-protocol"
+query = "topic:model-context-protocol"
+
+[[sources.queries]]
+name = "mcp-text"
+query = "\"model context protocol\" in:name,description,topics"
 
 [[sources.queries]]
 name = "local-llms"
-query = "topic:ollama OR topic:llama-cpp OR \"local llm\""
+query = "topic:ollama"
+
+[[sources.queries]]
+name = "llama-cpp"
+query = "topic:llama-cpp"
 
 [[sources.queries]]
 name = "agro-gis"
-query = "topic:gis OR topic:agriculture OR topic:geospatial"
+query = "topic:gis"
+
+[[sources.queries]]
+name = "agriculture"
+query = "topic:agriculture"
 
 [[sources.queries]]
 name = "timeseries-iot"
-query = "topic:iot OR topic:time-series OR topic:mqtt"
+query = "topic:iot"
 
 [[sources.queries]]
 name = "devtools"
-query = "topic:cli OR topic:developer-tools"
+query = "topic:developer-tools"
 
 # Manual own projects (private, GitLab-hosted, or local). Merged with public
 # GitHub repos discovered via the API; config entries can override metadata
@@ -328,7 +347,7 @@ weight = 1.2
 - `[[feeds]]` is the legacy RSS-only syntax and is still supported. `[[sources]]` is the preferred syntax for mixed source types. Both can coexist in one file.
 - Config values are validated on load: invalid feed/source URLs, unknown reporter formats, out-of-range timeouts and batch sizes, and unknown log levels are all reported (all problems at once). Suspicious or placeholder GitHub tokens produce a warning.
 - `REPO_RADAR_GITHUB_USERNAME` and `REPO_RADAR_GITHUB_TOKEN` can be omitted if the GitHub CLI (`gh`) is installed and authenticated — repo-radar falls back to `gh auth token` and `gh api user` to resolve them.
-- `github_search` authenticates with `GITHUB_TOKEN` or `GH_TOKEN`, then the resolved repo-radar token, then `gh auth token`. Rate-limit responses wait for `X-RateLimit-Reset` when the reset is soon; otherwise the source is recorded in `sources_failed`.
+- `github_search` authenticates with `GITHUB_TOKEN` or `GH_TOKEN`, then the resolved repo-radar token, then `gh auth token`. Rate-limit responses wait for `X-RateLimit-Reset` when the reset is soon; otherwise the source is recorded in `sources_failed`. Created-within windows use UTC dates and `created:>DATE` so the boundary day is excluded. On Mondays, `monday_created_within_days - created_within_days` extra days are added to the default window and to any per-query `created_within_days`. Do not join qualifiers with `OR`; GitHub rejects those queries.
 - RSS/Atom sources still honor GitHub URLs in the entry `<link>` element. When that link is not a repository, repo-radar also extracts `github.com/OWNER/REPO` URLs from the entry description or content.
 - Cached scan files in `data_dir/results/*.json` now include `sources_ok` and `sources_failed` (source name, error kind, HTTP status, message, timestamp). Older result files without those fields still load.
 - The KB pipeline runs automatically when `[kb] enabled = true`, or ad hoc via `repo-radar scan --accumulate`.

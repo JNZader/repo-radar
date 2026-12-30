@@ -175,9 +175,25 @@ impl AppConfig {
                             "sources[{i}] github_search created_within_days must be > 0"
                         ));
                     }
+                    if *created_within_days
+                        > crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                    {
+                        errors.push(format!(
+                            "sources[{i}] github_search created_within_days {created_within_days} exceeds maximum of {}",
+                            crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                        ));
+                    }
                     if monday_created_within_days.is_some_and(|days| days == 0) {
                         errors.push(format!(
                             "sources[{i}] github_search monday_created_within_days must be > 0"
+                        ));
+                    }
+                    if monday_created_within_days.is_some_and(|days| {
+                        days > crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                    }) {
+                        errors.push(format!(
+                            "sources[{i}] github_search monday_created_within_days exceeds maximum of {}",
+                            crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
                         ));
                     }
                     if *limit == 0 {
@@ -197,6 +213,21 @@ impl AppConfig {
                         if query.created_within_days().is_some_and(|days| days == 0) {
                             errors.push(format!(
                                 "sources[{i}] github_search queries[{qi}].created_within_days must be > 0"
+                            ));
+                        }
+                        if query.created_within_days().is_some_and(|days| {
+                            days > crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                        }) {
+                            errors.push(format!(
+                                "sources[{i}] github_search queries[{qi}].created_within_days exceeds maximum of {}",
+                                crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                            ));
+                        }
+                        if crate::adapters::source::github_search::query_has_or_with_qualifiers(
+                            query.query_text(),
+                        ) {
+                            errors.push(format!(
+                                "sources[{i}] github_search queries[{qi}] uses OR with a qualifier; use one topic per query or text terms with in:name,description,topics"
                             ));
                         }
                     }
@@ -952,7 +983,7 @@ own_repos = []          # paths to repoforge JSON exports
 # [[sources]]
 # type = "github_search"
 # created_within_days = 7
-# monday_created_within_days = 14
+# monday_created_within_days = 14  # Mondays add the extra days to every query window
 # min_stars = 10
 # require_license = true
 # exclude_forks = true
@@ -962,6 +993,7 @@ own_repos = []          # paths to repoforge JSON exports
 #   "topic:ai-agents",
 #   "topic:mcp",
 # ]
+# Do not join qualifiers with OR (`topic:mcp OR topic:foo` is rejected by GitHub).
 
 # Reporter output
 [reporter]
@@ -1805,5 +1837,35 @@ queries = ["topic:cli"]
             other => panic!("expected GitHubTrending, got {other:?}"),
         }
         assert!(config.apply_trending_period("yearly").is_err());
+    }
+
+    #[test]
+    fn validate_rejects_or_between_github_search_qualifiers() {
+        let toml_str = r#"
+[[sources]]
+type = "github_search"
+queries = ["topic:mcp OR topic:model-context-protocol"]
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("OR with a qualifier"), "error was: {err}");
+    }
+
+    #[test]
+    fn validate_rejects_overflowing_created_within_days() {
+        let mut config = AppConfig::default();
+        config.sources.push(SourceConfig::GitHubSearch {
+            queries: vec![crate::config::GitHubSearchQuery::Text("topic:cli".into())],
+            created_within_days: u32::MAX,
+            monday_created_within_days: None,
+            min_stars: None,
+            min_forks: None,
+            require_license: false,
+            exclude_forks: true,
+            exclude_archived: true,
+            limit: 30,
+        });
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("exceeds maximum"), "error was: {err}");
     }
 }

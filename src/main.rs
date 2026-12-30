@@ -416,7 +416,13 @@ async fn handle_scan(
         .into_diagnostic()?;
 
         let (pipeline_report, crossref_results, kb_report) =
-            pipeline.run_with_kb(&kb_pipeline).await.into_diagnostic()?;
+            match pipeline.run_with_kb(&kb_pipeline).await {
+                Ok(result) => result,
+                Err(e) => {
+                    persist_failed_scan_results(&config, &pipeline.last_source_status());
+                    return Err(e).into_diagnostic();
+                }
+            };
 
         let kb_msg = format!(
             "\n{}\n{kb_report}",
@@ -430,7 +436,13 @@ async fn handle_scan(
 
         (pipeline_report, crossref_results)
     } else {
-        pipeline.run().await.into_diagnostic()?
+        match pipeline.run().await {
+            Ok(result) => result,
+            Err(e) => {
+                persist_failed_scan_results(&config, &pipeline.last_source_status());
+                return Err(e).into_diagnostic();
+            }
+        }
     };
 
     let kb_path = resolve_kb_path(&config, kb_path_override.as_deref());
@@ -1224,6 +1236,26 @@ async fn handle_ingest(
     }
 
     Ok(())
+}
+
+fn persist_failed_scan_results(
+    config: &repo_radar::config::AppConfig,
+    status: &repo_radar::domain::source::SourceFetchStatus,
+) {
+    let store = repo_radar::infra::scan_store::ScanResultStore::new(
+        config.general.data_dir.join("results"),
+    );
+    if let Err(e) = store.save_with_sources(&[], &status.sources_ok, &status.sources_failed) {
+        eprintln!(
+            "{} Failed to cache scan failure history: {e}",
+            "Warning:".yellow().bold()
+        );
+    } else {
+        info!(
+            failed = status.sources_failed.len(),
+            "scan failure history cached"
+        );
+    }
 }
 
 fn handle_mark_seen(

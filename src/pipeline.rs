@@ -80,6 +80,8 @@ where
     own_repos: Option<Vec<OwnRepoSummary>>,
     /// When false, the caller marks seen URLs after ranking/output filtering.
     persist_seen: bool,
+    /// Fetch outcomes from the most recent run, including failed source fetches.
+    last_source_status: SourceFetchStatus,
 }
 
 impl<S, F, C, A, X, R> Pipeline<S, F, C, A, X, R>
@@ -114,7 +116,30 @@ where
             analyzer_config: AnalyzerConfig::default(),
             own_repos: None,
             persist_seen: true,
+            last_source_status: SourceFetchStatus::default(),
         }
+    }
+
+    /// Per-source outcomes from the most recent [`Self::run`] or [`Self::run_with_kb`].
+    #[must_use]
+    pub fn last_source_status(&self) -> SourceFetchStatus {
+        self.last_source_status.clone()
+    }
+
+    fn capture_source_status(&mut self, fetch_error: Option<&crate::infra::error::SourceError>) {
+        let mut status = self.source.fetch_status();
+        if status.sources_ok.is_empty()
+            && status.sources_failed.is_empty()
+            && let Some(error) = fetch_error
+        {
+            status
+                .sources_failed
+                .push(crate::domain::source::SourceFailure::from_error(
+                    self.source.name(),
+                    error,
+                ));
+        }
+        self.last_source_status = status;
     }
 
     /// Control whether the pipeline marks processed URLs as seen.
@@ -166,8 +191,10 @@ where
     ) -> Result<(PipelineReport, Vec<crate::domain::model::CrossRefResult>), PipelineError> {
         self.emit_progress("fetch", 10, "Fetching feeds...");
         info!("fetching entries from source");
-        let entries = self.source.fetch().await?;
-        let source_status = self.source.fetch_status();
+        let fetch_result = self.source.fetch().await;
+        self.capture_source_status(fetch_result.as_ref().err());
+        let entries = fetch_result?;
+        let source_status = self.last_source_status.clone();
         if source_status.all_failed() {
             return Err(PipelineError::Source(
                 crate::infra::error::SourceError::AllFailed(source_status.failure_summary()),
@@ -328,8 +355,10 @@ where
     > {
         self.emit_progress("fetch", 10, "Fetching feeds...");
         info!("fetching entries from source");
-        let entries = self.source.fetch().await?;
-        let source_status = self.source.fetch_status();
+        let fetch_result = self.source.fetch().await;
+        self.capture_source_status(fetch_result.as_ref().err());
+        let entries = fetch_result?;
+        let source_status = self.last_source_status.clone();
         if source_status.all_failed() {
             return Err(PipelineError::Source(
                 crate::infra::error::SourceError::AllFailed(source_status.failure_summary()),

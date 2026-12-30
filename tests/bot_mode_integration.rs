@@ -980,6 +980,76 @@ name = "broken-b"
         stderr.contains("all enabled sources failed") || stderr.contains("source stage failed"),
         "stderr must explain the outage: {stderr}"
     );
+
+    let results_dir = tmp.path().join("data").join("results");
+    let saved: Vec<_> = std::fs::read_dir(&results_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(
+        saved.len(),
+        1,
+        "failed scans must still persist a results file"
+    );
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(saved[0].path()).unwrap()).unwrap();
+    assert!(
+        payload["sources_failed"]
+            .as_array()
+            .is_some_and(|failed| !failed.is_empty()),
+        "persisted failure history missing: {payload}"
+    );
+}
+
+#[test]
+fn scan_github_search_only_failure_persists_results_file() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_sources_config(
+        &tmp,
+        r#"
+[[sources]]
+type = "github_search"
+queries = ["topic:cli"]
+"#,
+    );
+
+    let output = isolated_cmd()
+        .env("GITHUB_TOKEN", "definitely-not-a-valid-github-token")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "github_search auth failure must exit non-zero, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results_dir = tmp.path().join("data").join("results");
+    let saved: Vec<_> = std::fs::read_dir(&results_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(saved.len(), 1, "github_search failure must persist history");
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(saved[0].path()).unwrap()).unwrap();
+    let failed = payload["sources_failed"].as_array().unwrap();
+    assert!(
+        failed.iter().any(|item| {
+            item["source"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("github-search"))
+        }),
+        "expected github-search failure in {payload}"
+    );
 }
 
 #[test]

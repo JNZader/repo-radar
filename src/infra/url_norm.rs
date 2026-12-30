@@ -33,6 +33,7 @@ const GITHUB_RESERVED_OWNERS: &[&str] = &[
     "sponsors",
     "topics",
     "trending",
+    "user-attachments",
     "users",
 ];
 
@@ -275,6 +276,10 @@ pub fn extract_github_repos_from_text(text: &str) -> Vec<Url> {
 
     while let Some(rel) = lower[search_from..].find("github.com/") {
         let host_at = search_from + rel;
+        if !is_exact_github_host_prefix(&lower, host_at) {
+            search_from = host_at + "github.com/".len();
+            continue;
+        }
         let path_at = host_at + "github.com/".len();
         let rest = &text[path_at..];
         let end = rest
@@ -309,6 +314,23 @@ pub fn extract_github_repos_from_text(text: &str) -> Vec<Url> {
     }
 
     found
+}
+
+/// True when the `github.com/` match is the host `github.com` or `www.github.com`.
+fn is_exact_github_host_prefix(lower: &str, host_at: usize) -> bool {
+    if host_at == 0 {
+        return true;
+    }
+    let before = &lower[..host_at];
+    if before.ends_with("www.") {
+        let www_at = before.len() - 4;
+        return www_at == 0 || !is_host_char(before.as_bytes()[www_at - 1]);
+    }
+    !is_host_char(before.as_bytes()[host_at - 1])
+}
+
+fn is_host_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-'
 }
 
 /// Parse `owner` and `repo` from a GitHub URL.
@@ -514,6 +536,7 @@ mod tests {
             "https://github.com/marketplace/actions/checkout",
             "https://github.com/apps/github-actions",
             "https://github.com/settings/profile",
+            "https://github.com/user-attachments/assets/abc",
         ] {
             let url = Url::parse(raw).unwrap();
             assert!(
@@ -543,6 +566,28 @@ mod tests {
             vec![
                 "https://github.com/companion-inc/feynman",
                 "https://github.com/Omnigent-AI/omnigent",
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_github_repos_requires_exact_github_host() {
+        let text = r#"
+            https://docs.github.com/en/get-started
+            https://gist.github.com/octocat/aa5a315d61ae9438b18d
+            https://api.github.com/repos/cli/cli
+            https://github.com/user-attachments/assets/abc123
+            https://notgithub.com/owner/repo
+            https://github.com/cli/cli
+            www.github.com/BurntSushi/ripgrep
+        "#;
+        let repos = extract_github_repos_from_text(text);
+        let urls: Vec<_> = repos.iter().map(url::Url::as_str).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://github.com/cli/cli",
+                "https://github.com/BurntSushi/ripgrep",
             ]
         );
     }

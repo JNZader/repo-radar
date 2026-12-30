@@ -3,19 +3,21 @@
 use std::future::Future;
 use std::time::Duration;
 
-use chrono::{Datelike, Local, NaiveDate, Utc, Weekday};
+use chrono::{Datelike, Days, NaiveDate, Utc, Weekday};
 use serde::Deserialize;
 use tracing::{info, warn};
 use url::Url;
 
 use crate::config::GitHubSearchQuery;
 use crate::domain::model::FeedEntry;
-use crate::domain::source::Source;
+use crate::domain::source::{Source, SourceFailure, SourceFetchStatus};
 use crate::infra::error::SourceError;
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(90);
 const USER_AGENT: &str = "repo-radar/0.1";
+/// Upper bound for created-within windows (about 10 years).
+pub const MAX_CREATED_WITHIN_DAYS: u32 = 3650;
 
 /// Authenticated GitHub repository search driven by configured queries.
 pub struct GitHubSearchSource {
@@ -31,6 +33,7 @@ pub struct GitHubSearchSource {
     exclude_forks: bool,
     exclude_archived: bool,
     limit: usize,
+    last_status: std::sync::Mutex<SourceFetchStatus>,
 }
 
 /// Options used to construct [`GitHubSearchSource`].
@@ -67,6 +70,7 @@ impl GitHubSearchSource {
             exclude_forks: options.exclude_forks,
             exclude_archived: options.exclude_archived,
             limit: options.limit,
+            last_status: std::sync::Mutex::new(SourceFetchStatus::default()),
         }
     }
 
@@ -112,6 +116,21 @@ pub fn resolve_search_token(fallback: Option<&str>) -> Option<String> {
     None
 }
 
+/// Extra days added on Monday when `monday_created_within_days` is larger.
+#[must_use]
+pub fn monday_extra_days(
+    created_within_days: u32,
+    monday_created_within_days: Option<u32>,
+    today: Weekday,
+) -> u32 {
+    if today != Weekday::Mon {
+        return 0;
+    }
+    monday_created_within_days
+        .unwrap_or(created_within_days)
+        .saturating_sub(created_within_days)
+}
+
 /// Created-within window for `today`, honoring a Monday override.
 #[must_use]
 pub fn created_window_days(
@@ -119,11 +138,37 @@ pub fn created_window_days(
     monday_created_within_days: Option<u32>,
     today: Weekday,
 ) -> u32 {
-    if today == Weekday::Mon {
-        monday_created_within_days.unwrap_or(created_within_days)
-    } else {
-        created_within_days
+    created_within_days.saturating_add(monday_extra_days(
+        created_within_days,
+        monday_created_within_days,
+        today,
+    ))
+}
+
+/// Apply the Monday extra-day extension to a base window.
+#[must_use]
+pub fn apply_monday_window(base_days: u32, extra_days: u32) -> u32 {
+    base_days.saturating_add(extra_days)
+}
+
+/// True when `OR` joins GitHub search qualifiers, which the API rejects or
+/// treats as matching nothing.
+#[must_use]
+pub fn query_has_or_with_qualifiers(query: &str) -> bool {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    for window in tokens.windows(3) {
+        if window[1].eq_ignore_ascii_case("OR")
+            && (is_search_qualifier(window[0]) || is_search_qualifier(window[2]))
+        {
+            return true;
+        }
     }
+    false
+}
+
+fn is_search_qualifier(token: &str) -> bool {
+    let token = token.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\''));
+    token.contains(':') && !token.starts_with("http://") && !token.starts_with("https://")
 }
 
 /// Build the GitHub search `q` parameter from a configured query and filters.
@@ -139,7 +184,7 @@ pub fn build_search_query(
     let mut parts = vec![query.trim().to_string()];
     let lower = query.to_ascii_lowercase();
     if !lower.contains("created:") {
-        parts.push(format!("created:>={}", created_since.format("%Y-%m-%d")));
+        parts.push(format!("created:>{}", created_since.format("%Y-%m-%d")));
     }
     if let Some(stars) = min_stars
         && !lower.contains("stars:")
@@ -160,9 +205,20 @@ pub fn build_search_query(
     parts.join(" ")
 }
 
-fn created_since_date(days: u32) -> NaiveDate {
-    let today = Local::now().date_naive();
-    today - chrono::Duration::days(i64::from(days))
+fn created_since_date(days: u32) -> Result<NaiveDate, SourceError> {
+    if days == 0 || days > MAX_CREATED_WITHIN_DAYS {
+        return Err(SourceError::ParseFailed(format!(
+            "created_within_days {days} is out of range (expected 1..={MAX_CREATED_WITHIN_DAYS})"
+        )));
+    }
+    Utc::now()
+        .date_naive()
+        .checked_sub_days(Days::new(u64::from(days)))
+        .ok_or_else(|| {
+            SourceError::ParseFailed(format!(
+                "created_within_days {days} overflowed the date window"
+            ))
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,8 +275,9 @@ impl Source for GitHubSearchSource {
         let exclude_forks = self.exclude_forks;
         let exclude_archived = self.exclude_archived;
         let limit = self.limit;
+        let last_status = &self.last_status;
         async move {
-            fetch_search_repos(
+            let outcome = fetch_search_repos(
                 &client,
                 token.as_deref(),
                 &api_base,
@@ -234,12 +291,32 @@ impl Source for GitHubSearchSource {
                 exclude_archived,
                 limit,
             )
-            .await
+            .await;
+            let mut slot = last_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match outcome {
+                Ok((entries, status)) => {
+                    *slot = status;
+                    Ok(entries)
+                }
+                Err((err, status)) => {
+                    *slot = status;
+                    Err(err)
+                }
+            }
         }
     }
 
     fn name(&self) -> &'static str {
         "github-search"
+    }
+
+    fn fetch_status(&self) -> SourceFetchStatus {
+        self.last_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -257,46 +334,85 @@ async fn fetch_search_repos(
     exclude_forks: bool,
     exclude_archived: bool,
     limit: usize,
-) -> Result<Vec<FeedEntry>, SourceError> {
+) -> Result<(Vec<FeedEntry>, SourceFetchStatus), (SourceError, SourceFetchStatus)> {
+    let fail_all = |err: SourceError| {
+        let status = SourceFetchStatus {
+            sources_ok: Vec::new(),
+            sources_failed: vec![SourceFailure::from_error("github-search", &err)],
+        };
+        (err, status)
+    };
+
     let Some(token) = token.filter(|t| !t.is_empty()) else {
-        return Err(SourceError::Auth(
+        return Err(fail_all(SourceError::Auth(
             "github_search requires a GitHub token (GITHUB_TOKEN, GH_TOKEN, or gh auth token)"
                 .into(),
-        ));
+        )));
     };
 
     info!(queries = queries.len(), "running GitHub repository search");
 
-    let default_window = created_window_days(
-        created_within_days,
-        monday_created_within_days,
-        Local::now().weekday(),
-    );
+    let today = Utc::now().weekday();
+    let extra_days = monday_extra_days(created_within_days, monday_created_within_days, today);
 
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut failures = Vec::new();
-    let mut successes = 0usize;
+    let mut status = SourceFetchStatus::default();
+    let mut first_error: Option<SourceError> = None;
+    let per_page = if require_license { 100 } else { limit.min(100) };
 
     for query in queries {
-        let window = query.created_within_days().unwrap_or(default_window);
-        let q = build_search_query(
-            query.query_text(),
-            created_since_date(window),
-            min_stars,
-            min_forks,
-            exclude_forks,
-            exclude_archived,
-        );
+        let base_window = query.created_within_days().unwrap_or(created_within_days);
+        let window = apply_monday_window(base_window, extra_days);
         let source_name = query
             .name()
             .map(|name| format!("github-search:{name}"))
             .unwrap_or_else(|| "github-search".to_string());
 
-        match search_one_query(client, token, api_base, &q, limit.min(100)).await {
+        if query_has_or_with_qualifiers(query.query_text()) {
+            let err = SourceError::ParseFailed(format!(
+                "query '{}' uses OR with a qualifier; GitHub search rejects OR between qualifiers and returns no results when text is mixed with topic:",
+                query.query_text()
+            ));
+            warn!(query = query.query_text(), error = %err, "github_search query rejected");
+            status
+                .sources_failed
+                .push(SourceFailure::from_error(source_name, &err));
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+            continue;
+        }
+
+        let created_since = match created_since_date(window) {
+            Ok(date) => date,
+            Err(err) => {
+                status
+                    .sources_failed
+                    .push(SourceFailure::from_error(source_name, &err));
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
+            }
+        };
+        let q = build_search_query(
+            query.query_text(),
+            created_since,
+            min_stars,
+            min_forks,
+            exclude_forks,
+            exclude_archived,
+        );
+
+        match search_one_query(client, token, api_base, &q, per_page).await {
             Ok(items) => {
-                successes += 1;
+                status.sources_ok.push(source_name.clone());
+                let mut kept = 0usize;
                 for item in items {
+                    if kept >= limit {
+                        break;
+                    }
                     if require_license && !license_is_recognized(item.license.as_ref()) {
                         continue;
                     }
@@ -326,26 +442,30 @@ async fn fetch_search_repos(
                         published,
                         source_name: source_name.clone(),
                     });
+                    kept += 1;
                 }
             }
             Err(e) => {
                 warn!(query = query.query_text(), error = %e, "github_search query failed");
-                failures.push(e);
+                status
+                    .sources_failed
+                    .push(SourceFailure::from_error(source_name, &e));
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
             }
         }
     }
 
-    if successes == 0 {
-        if let Some(first) = failures.into_iter().next() {
-            return Err(first);
-        }
-        return Err(SourceError::AllFailed(
-            "github_search produced no successful queries".into(),
-        ));
+    if status.sources_ok.is_empty() {
+        let err = first_error.unwrap_or_else(|| {
+            SourceError::AllFailed("github_search produced no successful queries".into())
+        });
+        return Err((err, status));
     }
 
     info!(count = entries.len(), "github_search repos discovered");
-    Ok(entries)
+    Ok((entries, status))
 }
 
 async fn search_one_query(
@@ -424,29 +544,31 @@ async fn send_search(
     let reset_at = reset_header(response.headers());
     let retry_after = header_u32(response.headers(), "retry-after");
 
-    if status.as_u16() == 403
-        || status.as_u16() == 429
-        || remaining == Some(0) && !status.is_success()
-    {
-        let body = response.text().await.unwrap_or_default();
-        let reset = reset_at.unwrap_or_else(|| {
-            retry_after
-                .map(|secs| (Utc::now() + chrono::Duration::seconds(i64::from(secs))).to_rfc3339())
-                .unwrap_or_else(|| "unknown".into())
-        });
-        return Err(SourceError::RateLimited {
-            status: status.as_u16(),
-            reset_at: reset,
-            reason: if body.is_empty() {
-                "GitHub API rate limit exceeded".into()
-            } else {
-                body
-            },
-        });
-    }
-
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
+        if is_rate_limit_response(status.as_u16(), remaining, retry_after, &body) {
+            let reset = reset_at.unwrap_or_else(|| {
+                retry_after
+                    .map(|secs| {
+                        (Utc::now() + chrono::Duration::seconds(i64::from(secs))).to_rfc3339()
+                    })
+                    .unwrap_or_else(|| "unknown".into())
+            });
+            return Err(SourceError::RateLimited {
+                status: status.as_u16(),
+                reset_at: reset,
+                reason: if body.is_empty() {
+                    "GitHub API rate limit exceeded".into()
+                } else {
+                    body
+                },
+            });
+        }
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(SourceError::Auth(format!(
+                "GitHub API returned {status}: {body}"
+            )));
+        }
         return Err(SourceError::HttpStatus {
             status: status.as_u16(),
             reason: body,
@@ -458,6 +580,20 @@ async fn send_search(
         .await
         .map_err(|e| SourceError::ParseFailed(e.to_string()))?;
     Ok(parsed.items)
+}
+
+fn is_rate_limit_response(
+    status: u16,
+    remaining: Option<u32>,
+    retry_after: Option<u32>,
+    body: &str,
+) -> bool {
+    if status != 403 && status != 429 {
+        return false;
+    }
+    remaining == Some(0)
+        || retry_after.is_some()
+        || body.to_ascii_lowercase().contains("rate limit")
 }
 
 fn header_u32(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u32> {
@@ -545,7 +681,7 @@ mod tests {
             true,
         );
         assert!(q.contains("topic:mcp"));
-        assert!(q.contains("created:>=2026-12-23"));
+        assert!(q.contains("created:>2026-12-23"));
         assert!(q.contains("stars:>=10"));
         assert!(q.contains("forks:>=2"));
         assert!(q.contains("fork:false"));
@@ -555,7 +691,7 @@ mod tests {
     #[test]
     fn build_search_query_does_not_duplicate_existing_qualifiers() {
         let q = build_search_query(
-            "topic:mcp stars:>=50 created:>=2026-01-01",
+            "topic:mcp stars:>=50 created:>2026-01-01",
             NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
             Some(10),
             None,
@@ -689,7 +825,8 @@ mod tests {
             .map(|(_, v)| v.into_owned())
             .unwrap();
         assert!(q.contains("topic:iot"), "q was {q}");
-        assert!(q.contains("created:>="), "q was {q}");
+        assert!(q.contains("created:>"), "q was {q}");
+        assert!(!q.contains("created:>="), "q was {q}");
         assert!(q.contains("stars:>=10"), "q was {q}");
         assert!(q.contains("fork:false"), "q was {q}");
         assert!(q.contains("archived:false"), "q was {q}");
@@ -714,5 +851,146 @@ mod tests {
             options(vec![GitHubSearchQuery::Text("q".into())]),
         );
         assert_eq!(source.name(), "github-search");
+    }
+
+    #[test]
+    fn monday_extra_days_extends_default_and_per_query_windows() {
+        assert_eq!(monday_extra_days(7, Some(14), Weekday::Mon), 7);
+        assert_eq!(monday_extra_days(7, Some(14), Weekday::Wed), 0);
+        assert_eq!(apply_monday_window(3, 7), 10);
+        assert_eq!(created_window_days(7, Some(14), Weekday::Mon), 14);
+    }
+
+    #[test]
+    fn detects_or_between_qualifiers() {
+        assert!(query_has_or_with_qualifiers(
+            "topic:mcp OR topic:model-context-protocol"
+        ));
+        assert!(query_has_or_with_qualifiers(
+            "topic:mcp OR \"model context protocol\""
+        ));
+        assert!(query_has_or_with_qualifiers(
+            "ai agent OR llm-agent OR topic:ai-agents"
+        ));
+        assert!(!query_has_or_with_qualifiers(
+            "\"model context protocol\" in:name,description,topics"
+        ));
+        assert!(!query_has_or_with_qualifiers("topic:mcp"));
+    }
+
+    #[test]
+    fn created_since_date_rejects_overflowing_window() {
+        let err = created_since_date(u32::MAX).unwrap_err();
+        assert!(matches!(err, SourceError::ParseFailed(_)));
+        assert!(created_since_date(7).is_ok());
+    }
+
+    #[tokio::test]
+    async fn permission_403_is_not_treated_as_rate_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/repositories"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "42")
+                    .set_body_string("Resource not accessible by integration"),
+            )
+            .mount(&server)
+            .await;
+
+        let source = GitHubSearchSource::new_with_base(
+            reqwest::Client::new(),
+            Some("bad-token".into()),
+            options(vec![GitHubSearchQuery::Text("topic:cli".into())]),
+            server.uri(),
+        );
+        let err = source.fetch().await.unwrap_err();
+        assert!(matches!(err, SourceError::Auth(_)), "got {err}");
+        let status = source.fetch_status();
+        assert!(status.sources_ok.is_empty());
+        assert_eq!(status.sources_failed.len(), 1);
+        assert_eq!(status.sources_failed[0].kind, "auth");
+    }
+
+    #[tokio::test]
+    async fn partial_query_failure_is_recorded() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/repositories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_payload()))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/repositories"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("Bad credentials"))
+            .mount(&server)
+            .await;
+
+        let source = GitHubSearchSource::new_with_base(
+            reqwest::Client::new(),
+            Some("test-token".into()),
+            options(vec![
+                GitHubSearchQuery::Spec {
+                    query: "topic:mcp".into(),
+                    name: Some("mcp".into()),
+                    created_within_days: None,
+                },
+                GitHubSearchQuery::Spec {
+                    query: "topic:cli".into(),
+                    name: Some("cli".into()),
+                    created_within_days: None,
+                },
+            ]),
+            server.uri(),
+        );
+        let entries = source.fetch().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        let status = source.fetch_status();
+        assert_eq!(status.sources_ok, vec!["github-search:mcp".to_string()]);
+        assert_eq!(status.sources_failed.len(), 1);
+        assert_eq!(status.sources_failed[0].source, "github-search:cli");
+    }
+
+    #[tokio::test]
+    async fn license_filter_applies_before_per_query_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/repositories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 3,
+                "items": [
+                    {
+                        "full_name": "acme/unlicensed",
+                        "html_url": "https://github.com/acme/unlicensed",
+                        "description": "No license",
+                        "stargazers_count": 99,
+                        "created_at": "2026-12-28T00:00:00Z",
+                        "license": null
+                    },
+                    {
+                        "full_name": "acme/licensed",
+                        "html_url": "https://github.com/acme/licensed",
+                        "description": "Has MIT",
+                        "stargazers_count": 42,
+                        "created_at": "2026-12-28T00:00:00Z",
+                        "license": { "key": "mit", "spdx_id": "MIT" }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut opts = options(vec![GitHubSearchQuery::Text("topic:cli".into())]);
+        opts.limit = 1;
+        let source = GitHubSearchSource::new_with_base(
+            reqwest::Client::new(),
+            Some("test-token".into()),
+            opts,
+            server.uri(),
+        );
+        let entries = source.fetch().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "acme/licensed");
     }
 }
