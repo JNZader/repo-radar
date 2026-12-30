@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::domain::model::CrossRefResult;
+use crate::domain::source::SourceFailure;
 use crate::infra::atomic::atomic_write;
 use crate::infra::error::PipelineError;
 
@@ -21,6 +22,21 @@ pub struct ScanMeta {
 struct ScanFile {
     pub meta: ScanMeta,
     pub results: Vec<CrossRefResult>,
+    /// Sources that completed successfully during this run.
+    #[serde(default)]
+    pub sources_ok: Vec<String>,
+    /// Per-source failures recorded for this run. Missing on older files.
+    #[serde(default)]
+    pub sources_failed: Vec<SourceFailure>,
+}
+
+/// Full scan snapshot loaded from disk, including source failure history.
+#[derive(Debug, Clone)]
+pub struct ScanSnapshot {
+    pub meta: ScanMeta,
+    pub results: Vec<CrossRefResult>,
+    pub sources_ok: Vec<String>,
+    pub sources_failed: Vec<SourceFailure>,
 }
 
 /// JSON-file-backed store for scan results.
@@ -49,6 +65,21 @@ impl ScanResultStore {
     /// Returns `PipelineError::Cache` if the directory cannot be created or the
     /// file cannot be written.
     pub fn save(&self, results: &[CrossRefResult]) -> Result<ScanMeta, PipelineError> {
+        self.save_with_sources(results, &[], &[])
+    }
+
+    /// Save scan results together with per-source success/failure history.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PipelineError::Cache` if the directory cannot be created or the
+    /// file cannot be written.
+    pub fn save_with_sources(
+        &self,
+        results: &[CrossRefResult],
+        sources_ok: &[String],
+        sources_failed: &[SourceFailure],
+    ) -> Result<ScanMeta, PipelineError> {
         std::fs::create_dir_all(&self.dir).map_err(|e| {
             PipelineError::Cache(format!("creating results dir {}: {e}", self.dir.display()))
         })?;
@@ -70,6 +101,8 @@ impl ScanResultStore {
         let file = ScanFile {
             meta: meta.clone(),
             results: results.to_vec(),
+            sources_ok: sources_ok.to_vec(),
+            sources_failed: sources_failed.to_vec(),
         };
 
         let json = serde_json::to_string_pretty(&file)
@@ -139,6 +172,36 @@ impl ScanResultStore {
             .map_err(|e| PipelineError::Cache(format!("parsing {}: {e}", path.display())))?;
 
         Ok(file.results)
+    }
+
+    /// Load a full scan snapshot, including source failure history.
+    ///
+    /// Older files without `sources_failed` deserialize with empty lists.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PipelineError::Cache` if the file cannot be found or parsed.
+    pub fn load_snapshot(&self, id: &str) -> Result<ScanSnapshot, PipelineError> {
+        let path = self.dir.join(format!("{id}.json"));
+        if !path.exists() {
+            return Err(PipelineError::Cache(format!(
+                "scan result not found: {}",
+                path.display()
+            )));
+        }
+
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| PipelineError::Cache(format!("reading {}: {e}", path.display())))?;
+
+        let file: ScanFile = serde_json::from_str(&content)
+            .map_err(|e| PipelineError::Cache(format!("parsing {}: {e}", path.display())))?;
+
+        Ok(ScanSnapshot {
+            meta: file.meta,
+            results: file.results,
+            sources_ok: file.sources_ok,
+            sources_failed: file.sources_failed,
+        })
     }
 
     /// Load the most recent scan results, if any exist.
@@ -290,6 +353,68 @@ mod tests {
         let store = ScanResultStore::new(results_dir);
         let scans = store.list().unwrap();
         assert!(scans.is_empty());
+    }
+
+    #[test]
+    fn save_persists_sources_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScanResultStore::new(dir.path().join("results"));
+        let failed = vec![SourceFailure {
+            source: "github-search".into(),
+            error: "rate limited (403), resets at 2026-12-30T12:00:00Z: API rate limit exceeded"
+                .into(),
+            kind: "rate_limited".into(),
+            status: Some(403),
+            timestamp: Some(Utc::now()),
+        }];
+        let meta = store
+            .save_with_sources(&[sample_result("tool-a")], &["rss".into()], &failed)
+            .unwrap();
+        let snapshot = store.load_snapshot(&meta.id).unwrap();
+        assert_eq!(snapshot.results.len(), 1);
+        assert_eq!(snapshot.sources_ok, vec!["rss".to_string()]);
+        assert_eq!(snapshot.sources_failed.len(), 1);
+        assert_eq!(snapshot.sources_failed[0].source, "github-search");
+        assert_eq!(snapshot.sources_failed[0].kind, "rate_limited");
+        assert_eq!(snapshot.sources_failed[0].status, Some(403));
+        assert!(snapshot.sources_failed[0].timestamp.is_some());
+        assert!(
+            snapshot.sources_failed[0]
+                .error
+                .contains("API rate limit exceeded")
+        );
+    }
+
+    #[test]
+    fn load_legacy_results_without_sources_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let results_dir = dir.path().join("results");
+        std::fs::create_dir_all(&results_dir).unwrap();
+        let sample = sample_result("legacy");
+        let payload = serde_json::json!({
+            "meta": {
+                "id": "legacy-scan",
+                "scanned_at": Utc::now(),
+                "result_count": 1
+            },
+            "results": [sample]
+        });
+        std::fs::write(
+            results_dir.join("legacy-scan.json"),
+            serde_json::to_vec_pretty(&payload).unwrap(),
+        )
+        .unwrap();
+
+        let store = ScanResultStore::new(results_dir);
+        let loaded = store.load("legacy-scan").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].analysis.candidate.entry.title, "legacy");
+        let snapshot = store.load_snapshot("legacy-scan").unwrap();
+        assert!(snapshot.sources_ok.is_empty());
+        assert!(snapshot.sources_failed.is_empty());
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "legacy-scan");
     }
 
     #[test]

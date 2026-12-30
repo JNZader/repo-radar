@@ -104,6 +104,11 @@ pub enum Command {
         /// Emit ranked results without recording newly emitted URLs in SeenStore.
         #[arg(long)]
         no_mark_seen: bool,
+
+        /// Override the GitHub trending period for every `github_trending` source
+        /// (`daily`, `weekly`, or `monthly`).
+        #[arg(long)]
+        period: Option<String>,
     },
 
     /// Ingest external/social URLs through the same discovery pipeline.

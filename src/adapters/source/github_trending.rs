@@ -8,6 +8,7 @@ use url::Url;
 use crate::domain::model::FeedEntry;
 use crate::domain::source::Source;
 use crate::infra::error::SourceError;
+use crate::infra::url_norm::is_github_repo_identity;
 
 /// Fetches trending repositories from GitHub's trending page via HTML scraping.
 pub struct GitHubTrendingSource {
@@ -84,9 +85,10 @@ async fn fetch_trending(
 /// Parse GitHub trending HTML to extract repo links.
 ///
 /// Each trending repo is wrapped in an `<article>` tag. Inside, the first
-/// `href="/owner/repo"` (exactly 2 path segments, no `/login` prefix) is the
-/// canonical repo link. We scan the full article block — not line by line —
-/// because the `<h2 class="h3">` and `<a href=...>` are on separate lines.
+/// `href="/owner/repo"` that is a real repository path (exactly 2 path
+/// segments, not a reserved route such as `/sponsors/USER`) is the canonical
+/// repo link. We scan the full article block — not line by line — because the
+/// `<h2 class="h3">` and `<a href=...>` are on separate lines.
 fn parse_trending_html(html: &str, _language: Option<&str>) -> Vec<FeedEntry> {
     let mut entries = Vec::new();
 
@@ -119,7 +121,8 @@ fn parse_trending_html(html: &str, _language: Option<&str>) -> Vec<FeedEntry> {
 /// Extract a repo entry from the content of a single `<article>` block.
 ///
 /// Scans for `href="/owner/repo"` patterns (exactly 2 path segments).
-/// Skips login redirects (`/login?...`) and sub-paths like `/issues`.
+/// Skips login redirects (`/login?...`), sub-paths like `/issues`, and
+/// non-repository routes such as `/sponsors/USER`, `/orgs/...`, `/topics/...`.
 fn extract_repo_from_article(chunk: &str) -> Option<FeedEntry> {
     // Walk through all href="/" occurrences in this article chunk
     let mut search = chunk;
@@ -132,7 +135,7 @@ fn extract_repo_from_article(chunk: &str) -> Option<FeedEntry> {
         // Skip login redirects and query-string paths
         if !path.contains('?') && !path.contains('#') {
             let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
-            if segments.len() == 2 && !segments[0].is_empty() && !segments[1].is_empty() {
+            if segments.len() == 2 && is_github_repo_identity(segments[0], segments[1]) {
                 let owner = segments[0];
                 let repo = segments[1];
                 if let Ok(repo_url) = Url::parse(&format!("https://github.com/{owner}/{repo}")) {
@@ -291,5 +294,51 @@ mod tests {
     fn name_returns_github_trending() {
         let source = GitHubTrendingSource::new(None, "daily".into(), reqwest::Client::new());
         assert_eq!(source.name(), "github-trending");
+    }
+
+    #[test]
+    fn parses_real_trending_html_and_skips_sponsors() {
+        let html = include_str!("../../../tests/fixtures/github_trending.html");
+        let entries = parse_trending_html(html, None);
+        let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "cursor/plugins",
+                "mattpocock/skills",
+                "coreyhaines31/marketingskills",
+                "obra/superpowers",
+            ]
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.repo_url.as_str().contains("/sponsors/")),
+            "sponsors links must not become repo candidates: {titles:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.repo_url.as_str().starts_with("https://github.com/")),
+        );
+    }
+
+    #[test]
+    fn skips_non_repo_paths_inside_article() {
+        let html = r#"
+        <article class="Box-row">
+          <a href="/sponsors/octocat">Sponsor</a>
+          <a href="/orgs/github">Org</a>
+          <a href="/users/octocat">User</a>
+          <a href="/topics/rust">Topic</a>
+          <a href="/collections/clean-code">Collection</a>
+          <a href="/marketplace/actions/checkout">Marketplace</a>
+          <a href="/apps/github-actions">App</a>
+          <a href="/octocat/Hello-World">octocat/Hello-World</a>
+        </article>
+        "#;
+        let entries = parse_trending_html(html, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "octocat/Hello-World");
     }
 }

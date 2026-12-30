@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Open Source Projects - Latest Discoveries</title>
+    <description>Discover the best open-source projects from GitHub. Curated collection of trending repositories, hidden gems, and amazing developer tools.</description>
+    <link>https://www.opensourceprojects.dev</link>
+    <atom:link href="https://www.opensourceprojects.dev/rss" rel="self" type="application/rss+xml" />
+    <language>en-US</language>
+    <lastBuildDate>Wed, 30 Dec 2026 12:01:37 GMT</lastBuildDate>
+    <managingEditor>hello@opensourceprojects.dev (Open Source Projects)</managingEditor>
+    <webMaster>hello@opensourceprojects.dev (Open Source Projects)</webMaster>
+    <generator>Open Source Projects RSS Generator</generator>
+    <docs>https://www.rssboard.org/rss-specification</docs>
+    <cloud domain="opensourceprojects.dev" port="80" path="/rss" registerProcedure="" protocol="soap"/>
+    <ttl>300</ttl>
+    <image>
+      <url>https://www.opensourceprojects.dev/images/open-source-logo-830x460.jpg</url>
+      <title>Open Source Projects - Latest Discoveries</title>
+      <link>https://www.opensourceprojects.dev</link>
+      <width>144</width>
+      <height>144</height>
+      <description>Discover the best open-source projects from GitHub. Curated collection of trending repositories, hidden gems, and amazing developer tools.</description>
+    </image>
+  <item>
+    <title>Open source research agent that checks citations and audits paper code</title>
+    <description><![CDATA[You&apos;ve probably had this experience: you ask an AI assistant about a paper, and it confidently hands you a citation that doesn&apos;t exist, or a summary of code that was never in the repo. For research work, that&apos;s not a minor annoyance—it&apos;s a dealbreaker. Feynman is an open source research agent built ...
+
+GitHub Repository: https://github.com/companion-inc/feynman]]></description>
+    <link>https://www.opensourceprojects.dev/post/feynman</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/feynman</guid>
+    <pubDate>Tue, 29 Dec 2026 05:10:04 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/companion-inc/feynman" type="image/png" />
+  </item>
+  <item>
+    <title>One orchestration layer over Claude Code, Codex, Cursor, and more</title>
+    <description><![CDATA[You&apos;ve probably got a favorite coding agent by now. Maybe it&apos;s Claude Code, maybe Codex, maybe you&apos;ve got a subscription to one and an API key for another, and a teammate who swears by something else entirely. The problem isn&apos;t picking one—it&apos;s that they don&apos;t talk to each other, they don&apos;t follow y...
+
+GitHub Repository: https://github.com/omnigent-ai/omnigent]]></description>
+    <link>https://www.opensourceprojects.dev/post/omnigent</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/omnigent</guid>
+    <pubDate>Tue, 29 Dec 2026 01:56:30 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/omnigent-ai/omnigent" type="image/png" />
+  </item>
+  <item>
+    <title>OpenTelemetry-based Python SDK for tracing, evaluating, and governing AI agents</title>
+    <description><![CDATA[So your agent just made 47 tool calls, burned through $12 of tokens, and you have no idea what it actually did. Or maybe you&apos;re shipping to production and someone from legal is asking how you&apos;d prove your agent complies with the EU AI Act. Either way, you&apos;re staring at a gap: the tooling for AI agen...
+
+GitHub Repository: https://github.com/traccia-ai/traccia-py]]></description>
+    <link>https://www.opensourceprojects.dev/post/traccia-py</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/traccia-py</guid>
+    <pubDate>Tue, 29 Dec 2026 01:56:02 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/traccia-ai/traccia-py" type="image/png" />
+  </item>
+  <item>
+    <title>Modular CUDA container builds for AI/ML packages on Jetson</title>
+    <description><![CDATA[If you&apos;ve ever tried to get a modern AI/ML stack running on an NVIDIA Jetson, you know the pain. The wheels aren&apos;t always there, the versions don&apos;t line up, and you end up spelunking through forum threads from two years ago hoping someone solved your exact problem. The jetson-containers project is a...
+
+GitHub Repository: https://github.com/dusty-nv/jetson-containers]]></description>
+    <link>https://www.opensourceprojects.dev/post/jetson-containers</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/jetson-containers</guid>
+    <pubDate>Tue, 29 Dec 2026 01:55:31 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/dusty-nv/jetson-containers" type="image/png" />
+  </item>
+  <item>
+    <title>Gantt charts from declarative JSON, with AI editing and six synced views</title>
+    <description><![CDATA[You&apos;ve probably been here: someone asks for a project timeline, and you end up fighting a spreadsheet, dragging bars around in a tool that costs more than your laptop, or hand-editing an XML file that looks like it was designed in 1998. Jantt takes a different approach—it treats your Gantt chart as ...
+
+GitHub Repository: https://github.com/ahmadhassan-bted/jantt]]></description>
+    <link>https://www.opensourceprojects.dev/post/jantt</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/jantt</guid>
+    <pubDate>Tue, 29 Dec 2026 01:54:57 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/ahmadhassan-bted/jantt" type="image/png" />
+  </item>
+  <item>
+    <title>Self-hosted web app for managing 2FA accounts and generating codes</title>
+    <description><![CDATA[You&apos;ve probably got a dozen accounts with two-factor authentication turned on, and every time you log in on your laptop, you&apos;re reaching for your phone. Worse, if that phone disappears, so does your access to everything. 2FAuth is a self-hosted web app that keeps your 2FA accounts in a database you ...
+
+GitHub Repository: https://github.com/bubka/2fauth]]></description>
+    <link>https://www.opensourceprojects.dev/post/2fauth</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/2fauth</guid>
+    <pubDate>Tue, 29 Dec 2026 01:54:33 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/bubka/2fauth" type="image/png" />
+  </item>
+  <item>
+    <title>A terminal YouTube player and downloader that needs no API key</title>
+    <description><![CDATA[You want to listen to something on YouTube, but you don&apos;t want to open a browser, sit through the recommendation feed, or deal with whatever the site&apos;s interface looks like this month. What if you could search, stream, and download from the command line instead? That&apos;s what yewtube does.
+
+GitHub Repository: https://github.com/mps-youtube/yewtube]]></description>
+    <link>https://www.opensourceprojects.dev/post/yewtube</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/yewtube</guid>
+    <pubDate>Tue, 29 Dec 2026 01:54:05 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/mps-youtube/yewtube" type="image/png" />
+  </item>
+  <item>
+    <title>A personal CRM for your friends and family, not sales leads</title>
+    <description><![CDATA[You&apos;ve got a contacts app with a few hundred entries, and most of them are just names and phone numbers. Somewhere in your head is the fact that one of those people had a baby last spring, another one&apos;s father has been in and out of hospital, and a third is allergic to shellfish. Good luck keeping t...
+
+GitHub Repository: https://github.com/monicahq/monica]]></description>
+    <link>https://www.opensourceprojects.dev/post/monica</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/monica</guid>
+    <pubDate>Tue, 29 Dec 2026 01:53:37 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/monicahq/monica" type="image/png" />
+  </item>
+  <item>
+    <title>A clay kit for three.js that teaches your coding agent to sculpt scenes</title>
+    <description><![CDATA[You&apos;ve probably had this experience: you describe a scene to a coding agent, and what comes back is technically correct and completely lifeless. The lighting is flat, the shapes are primitives, and nothing moves. claymation is a three.js kit built specifically for this problem — it ships with a skil...
+
+GitHub Repository: https://github.com/fournarin/claymation]]></description>
+    <link>https://www.opensourceprojects.dev/post/claymation</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/claymation</guid>
+    <pubDate>Tue, 29 Dec 2026 01:52:54 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/fournarin/claymation" type="image/png" />
+  </item>
+  <item>
+    <title>Point one Docker container at a folder, get a shareable media library</title>
+    <description><![CDATA[You&apos;ve got a folder full of game clips, videos, and photos sitting on a drive somewhere. Maybe you want to send one to a friend, maybe you want a permanent link you can paste into Discord. The usual answer involves uploading to some service with caps and re-encoding and links that eventually rot. Fi...
+
+GitHub Repository: https://github.com/fireshare-app/fireshare]]></description>
+    <link>https://www.opensourceprojects.dev/post/fireshare</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/fireshare</guid>
+    <pubDate>Tue, 29 Dec 2026 01:52:26 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/fireshare-app/fireshare" type="image/png" />
+  </item>
+  <item>
+    <title>Drop books in a folder; it converts, repairs, and shelves them</title>
+    <description><![CDATA[You&apos;ve got a Calibre library. Maybe it&apos;s tidy, maybe it&apos;s a graveyard of half-tagged EPUBs and files nobody&apos;s opened in years. Either way, the fiddly parts — converting formats, fixing metadata, actually getting books onto your reader — are the parts you&apos;d rather not think about. Calibre-Web Automat...
+
+GitHub Repository: https://github.com/crocodilestick/calibre-web-automated]]></description>
+    <link>https://www.opensourceprojects.dev/post/calibre-web-automated</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/calibre-web-automated</guid>
+    <pubDate>Tue, 29 Dec 2026 01:51:45 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/crocodilestick/calibre-web-automated" type="image/png" />
+  </item>
+  <item>
+    <title>A native/Wasm language with incremental checks and compile-time ownership</title>
+    <description><![CDATA[You know the loop. You change one line, hit save, and then sit there while the whole test suite crawls through files that couldn&apos;t possibly have been affected. Or you write a function, and it quietly reaches out to the file system, and now your test has to mock something you never declared. Blood is...
+
+GitHub Repository: https://github.com/anomalyco/blood]]></description>
+    <link>https://www.opensourceprojects.dev/post/blood</link>
+    <guid isPermaLink="true">https://www.opensourceprojects.dev/post/blood</guid>
+    <pubDate>Tue, 29 Dec 2026 01:51:05 GMT</pubDate>
+    <author>githubprojects@opensourceprojects.dev (githubprojects)</author>
+    <source url="https://www.opensourceprojects.dev/rss">Open Source Projects</source>
+    <enclosure url="https://opengraph.githubassets.com/1/anomalyco/blood" type="image/png" />
+  </item>
+  </channel>
+</rss>

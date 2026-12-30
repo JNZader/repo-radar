@@ -76,9 +76,11 @@ Flags:
 - `--format <json|markdown|console>` — format used when printing ranked output.
 - `--stdout` — print the filtered, ranked payload to stdout. Logs and progress go to stderr so `--format json --stdout` stays machine-readable. An empty delta still emits valid JSON with `"items": []` and exit code 0. JSON payloads also include `sources_ok` and `sources_failed`. If every enabled source fails, the process exits non-zero and writes a clear error to stderr.
 - `--no-mark-seen` — run the full pipeline and emit ranked results without writing newly emitted URLs into `SeenStore`. `--only-new` still consults the existing seen set.
+- `--period <daily|weekly|monthly>` — override the trending window for every `github_trending` source on this scan. Config values (`since` or `period`) stay unchanged on disk.
 
 ```sh
 repo-radar scan --only-new --top 10 --max-per-source 2 --max-per-repo 1 --min-score 0.3 --format json --stdout
+repo-radar scan --period weekly
 ```
 
 ### `ingest`
@@ -249,6 +251,7 @@ name = "Example Feed"
 type = "github_trending"
 language = "Rust"
 since = "daily"   # daily | weekly | monthly
+# period = "weekly"  # alias for `since`; `--period` on `scan` overrides every trending source
 
 [[sources]]
 type = "hackernews"
@@ -273,6 +276,41 @@ type = "github_releases"
 repos = ["rust-lang/rust"]
 limit = 10
 
+[[sources]]
+type = "github_search"
+created_within_days = 7
+monday_created_within_days = 14   # used on Mondays instead of created_within_days
+min_stars = 10
+min_forks = 0
+require_license = true
+exclude_forks = true
+exclude_archived = true
+limit = 20                        # results per query
+
+[[sources.queries]]
+name = "agents"
+query = "ai agent OR llm-agent OR topic:ai-agents"
+
+[[sources.queries]]
+name = "mcp"
+query = "topic:mcp OR \"model context protocol\""
+
+[[sources.queries]]
+name = "local-llms"
+query = "topic:ollama OR topic:llama-cpp OR \"local llm\""
+
+[[sources.queries]]
+name = "agro-gis"
+query = "topic:gis OR topic:agriculture OR topic:geospatial"
+
+[[sources.queries]]
+name = "timeseries-iot"
+query = "topic:iot OR topic:time-series OR topic:mqtt"
+
+[[sources.queries]]
+name = "devtools"
+query = "topic:cli OR topic:developer-tools"
+
 # Manual own projects (private, GitLab-hosted, or local). Merged with public
 # GitHub repos discovered via the API; config entries can override metadata
 # and boost `weight`.
@@ -290,6 +328,9 @@ weight = 1.2
 - `[[feeds]]` is the legacy RSS-only syntax and is still supported. `[[sources]]` is the preferred syntax for mixed source types. Both can coexist in one file.
 - Config values are validated on load: invalid feed/source URLs, unknown reporter formats, out-of-range timeouts and batch sizes, and unknown log levels are all reported (all problems at once). Suspicious or placeholder GitHub tokens produce a warning.
 - `REPO_RADAR_GITHUB_USERNAME` and `REPO_RADAR_GITHUB_TOKEN` can be omitted if the GitHub CLI (`gh`) is installed and authenticated — repo-radar falls back to `gh auth token` and `gh api user` to resolve them.
+- `github_search` authenticates with `GITHUB_TOKEN` or `GH_TOKEN`, then the resolved repo-radar token, then `gh auth token`. Rate-limit responses wait for `X-RateLimit-Reset` when the reset is soon; otherwise the source is recorded in `sources_failed`.
+- RSS/Atom sources still honor GitHub URLs in the entry `<link>` element. When that link is not a repository, repo-radar also extracts `github.com/OWNER/REPO` URLs from the entry description or content.
+- Cached scan files in `data_dir/results/*.json` now include `sources_ok` and `sources_failed` (source name, error kind, HTTP status, message, timestamp). Older result files without those fields still load.
 - The KB pipeline runs automatically when `[kb] enabled = true`, or ad hoc via `repo-radar scan --accumulate`.
 
 ## Environment Variables
@@ -297,6 +338,7 @@ weight = 1.2
 | Variable | Purpose |
 |---|---|
 | `REPO_RADAR_GITHUB_TOKEN` | GitHub API token for metadata enrichment, filtering, and cross-reference. Falls back to `gh auth token` if unset. |
+| `GITHUB_TOKEN` / `GH_TOKEN` | Preferred tokens for the `github_search` source. Falls back to the repo-radar token and `gh auth token`. |
 | `REPO_RADAR_GITHUB_USERNAME` | GitHub username used to match discoveries against your own repositories. Falls back to `gh api user` if unset. |
 | `REPO_RADAR_DASHBOARD_TOKEN` | Optional bearer token that, when set, protects all dashboard routes. |
 | `REPO_RADAR_LLM_API_KEY` | Optional LLM API key. Loaded into config and shown (masked) on the dashboard config page. Note: the `compare`/KB LLM calls authenticate with `[kb] llm_auth_token`, not this variable. |
@@ -326,6 +368,7 @@ By default the server binds to `127.0.0.1:3000`. Use `repo-radar serve --host 0.
 | GitHub Skills | Repositories containing `SKILL.md` files | `type = "github_skills"` |
 | Hugging Face | Trending models, datasets, Spaces, and Daily Papers via public HTTP APIs | `type = "huggingface"` |
 | GitHub Releases | Release Atom feeds for configured `owner/repo` values | `type = "github_releases"` |
+| GitHub Search | Authenticated repository search from fixed TOML queries | `type = "github_search"` |
 | Hacker News | Show HN launches by default; `kind` can be `show`, `top`, `new`, or `best` | `type = "hackernews"` |
 
 Multiple sources are fanned out concurrently and merged; a single configured source is used directly, and no sources falls back to a no-op.

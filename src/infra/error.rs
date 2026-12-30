@@ -10,6 +10,41 @@ pub enum SourceError {
     Network(#[from] reqwest::Error),
     #[error("all enabled sources failed: {0}")]
     AllFailed(String),
+    #[error("rate limited ({status}), resets at {reset_at}: {reason}")]
+    RateLimited {
+        status: u16,
+        reset_at: String,
+        reason: String,
+    },
+    #[error("HTTP {status}: {reason}")]
+    HttpStatus { status: u16, reason: String },
+    #[error("{0}")]
+    Auth(String),
+}
+
+impl SourceError {
+    /// Stable kind label persisted in scan results and stdout payloads.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::FetchFailed { .. } => "fetch_failed",
+            Self::ParseFailed(_) => "parse_failed",
+            Self::Network(_) => "network",
+            Self::AllFailed(_) => "all_failed",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::HttpStatus { .. } => "http_status",
+            Self::Auth(_) => "auth",
+        }
+    }
+
+    /// HTTP status associated with this error, if any.
+    #[must_use]
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::RateLimited { status, .. } | Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Error)]

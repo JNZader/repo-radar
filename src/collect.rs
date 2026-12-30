@@ -3,9 +3,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use crate::adapters::source::github_search::resolve_search_token;
 use crate::adapters::source::{
-    GitHubSkillsSource, GitHubTrendingSource, HackerNewsSource, HuggingFaceSource, MultiSource,
-    NoopSource, RedditSource, RssSource, SourceAdapter, StaticSource, github_release_feeds,
+    GitHubSearchOptions, GitHubSearchSource, GitHubSkillsSource, GitHubTrendingSource,
+    HackerNewsSource, HuggingFaceSource, MultiSource, NoopSource, RedditSource, RssSource,
+    SourceAdapter, StaticSource, github_release_feeds,
 };
 use crate::config::{AppConfig, SourceConfig};
 use crate::domain::model::{CrossRefResult, FeedEntry, OwnRepoSummary};
@@ -169,6 +171,33 @@ pub fn build_source(config: &AppConfig, client: &reqwest::Client) -> SourceAdapt
                 adapters.push(SourceAdapter::Rss(RssSource::new(
                     github_release_feeds(repos, *limit),
                     client.clone(),
+                )));
+            }
+            SourceConfig::GitHubSearch {
+                queries,
+                created_within_days,
+                monday_created_within_days,
+                min_stars,
+                min_forks,
+                require_license,
+                exclude_forks,
+                exclude_archived,
+                limit,
+            } => {
+                adapters.push(SourceAdapter::GitHubSearch(GitHubSearchSource::new(
+                    client.clone(),
+                    resolve_search_token(config.general.github_token.as_deref()),
+                    GitHubSearchOptions {
+                        queries: queries.clone(),
+                        created_within_days: *created_within_days,
+                        monday_created_within_days: *monday_created_within_days,
+                        min_stars: *min_stars,
+                        min_forks: *min_forks,
+                        require_license: *require_license,
+                        exclude_forks: *exclude_forks,
+                        exclude_archived: *exclude_archived,
+                        limit: *limit,
+                    },
                 )));
             }
         }

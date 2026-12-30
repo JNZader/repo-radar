@@ -87,12 +87,14 @@ async fn main() -> Result<()> {
             ref format,
             stdout,
             no_mark_seen,
+            ref period,
         } => {
             handle_scan(
                 cli.config.as_deref(),
                 dry_run,
                 accumulate,
                 kb_path.clone(),
+                period.clone(),
                 BotFlags {
                     only_new,
                     top,
@@ -242,6 +244,7 @@ async fn handle_scan(
     dry_run: bool,
     accumulate: bool,
     kb_path_override: Option<std::path::PathBuf>,
+    period_override: Option<String>,
     flags: BotFlags,
 ) -> Result<()> {
     // Check if config exists; if not, show first-run message (REQ-10)
@@ -268,8 +271,12 @@ async fn handle_scan(
 
     flags.validate().map_err(|e| miette::miette!("{e}"))?;
 
-    let config = load_config(config_path_override).into_diagnostic()?;
+    let mut config = load_config(config_path_override).into_diagnostic()?;
     info!("config loaded");
+
+    if let Some(ref period) = period_override {
+        config.apply_trending_period(period).into_diagnostic()?;
+    }
 
     if dry_run {
         if flags.wants_stdout() && flags.output_format("json") == "json" {
@@ -464,7 +471,11 @@ async fn handle_scan(
     let store = repo_radar::infra::scan_store::ScanResultStore::new(
         config.general.data_dir.join("results"),
     );
-    if let Err(e) = store.save(&cached) {
+    if let Err(e) = store.save_with_sources(
+        &cached,
+        &report.source_status.sources_ok,
+        &report.source_status.sources_failed,
+    ) {
         eprintln!(
             "{} Failed to cache scan results: {e}",
             "Warning:".yellow().bold()
