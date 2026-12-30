@@ -39,6 +39,18 @@ pub struct ScanSnapshot {
     pub sources_failed: Vec<SourceFailure>,
 }
 
+impl ScanSnapshot {
+    /// True when every enabled source failed and none succeeded.
+    #[must_use]
+    pub fn all_sources_failed(&self) -> bool {
+        self.sources_ok.is_empty() && !self.sources_failed.is_empty()
+    }
+}
+
+fn file_all_sources_failed(file: &ScanFile) -> bool {
+    file.sources_ok.is_empty() && !file.sources_failed.is_empty()
+}
+
 /// JSON-file-backed store for scan results.
 ///
 /// Layout:
@@ -151,6 +163,45 @@ impl ScanResultStore {
         Ok(metas)
     }
 
+    /// List scans that produced usable results, skipping runs where every source failed.
+    ///
+    /// Failed scans stay on disk for history; latest-result readers should use this list.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PipelineError::Cache` if the directory cannot be read.
+    pub fn list_usable(&self) -> Result<Vec<ScanMeta>, PipelineError> {
+        if !self.dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let entries = std::fs::read_dir(&self.dir).map_err(|e| {
+            PipelineError::Cache(format!("reading results dir {}: {e}", self.dir.display()))
+        })?;
+
+        let mut metas: Vec<ScanMeta> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|e| {
+                let content = std::fs::read_to_string(e.path()).ok()?;
+                let file: ScanFile = match serde_json::from_str(&content) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        warn!(path = %e.path().display(), %err, "skipping corrupt scan file");
+                        return None;
+                    }
+                };
+                if file_all_sources_failed(&file) {
+                    return None;
+                }
+                Some(file.meta)
+            })
+            .collect();
+
+        metas.sort_by_key(|b| std::cmp::Reverse(b.scanned_at));
+        Ok(metas)
+    }
+
     /// Load full results for a specific scan by ID.
     ///
     /// # Errors
@@ -210,7 +261,7 @@ impl ScanResultStore {
     ///
     /// Returns `PipelineError::Cache` on I/O or parse errors.
     pub fn load_latest(&self) -> Result<Option<Vec<CrossRefResult>>, PipelineError> {
-        let scans = self.list()?;
+        let scans = self.list_usable()?;
         match scans.first() {
             Some(meta) => Ok(Some(self.load(&meta.id)?)),
             None => Ok(None),
@@ -327,6 +378,38 @@ mod tests {
         let latest = store.load_latest().unwrap().unwrap();
         assert_eq!(latest.len(), 1);
         assert_eq!(latest[0].analysis.candidate.entry.title, "new");
+    }
+
+    #[test]
+    fn load_latest_skips_all_sources_failed_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScanResultStore::new(dir.path().join("results"));
+
+        store
+            .save_with_sources(&[sample_result("kept")], &["rss".into()], &[])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        store
+            .save_with_sources(
+                &[],
+                &[],
+                &[SourceFailure {
+                    source: "rss".into(),
+                    error: "failed to fetch feed".into(),
+                    kind: "fetch_failed".into(),
+                    status: None,
+                    timestamp: Some(Utc::now()),
+                }],
+            )
+            .unwrap();
+
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 2, "failed scans stay in history");
+        let usable = store.list_usable().unwrap();
+        assert_eq!(usable.len(), 1);
+        let latest = store.load_latest().unwrap().unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].analysis.candidate.entry.title, "kept");
     }
 
     #[test]

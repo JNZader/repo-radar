@@ -18,8 +18,28 @@ pub enum SourceError {
     },
     #[error("HTTP {status}: {reason}")]
     HttpStatus { status: u16, reason: String },
-    #[error("{0}")]
-    Auth(String),
+    #[error("{reason}")]
+    Auth { status: Option<u16>, reason: String },
+}
+
+impl SourceError {
+    /// Authentication or permission failure, optionally with an HTTP status.
+    #[must_use]
+    pub fn auth(reason: impl Into<String>) -> Self {
+        Self::Auth {
+            status: None,
+            reason: reason.into(),
+        }
+    }
+
+    /// Authentication or permission failure with an HTTP status.
+    #[must_use]
+    pub fn auth_status(status: u16, reason: impl Into<String>) -> Self {
+        Self::Auth {
+            status: Some(status),
+            reason: reason.into(),
+        }
+    }
 }
 
 impl SourceError {
@@ -33,7 +53,7 @@ impl SourceError {
             Self::AllFailed(_) => "all_failed",
             Self::RateLimited { .. } => "rate_limited",
             Self::HttpStatus { .. } => "http_status",
-            Self::Auth(_) => "auth",
+            Self::Auth { .. } => "auth",
         }
     }
 
@@ -42,6 +62,7 @@ impl SourceError {
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::RateLimited { status, .. } | Self::HttpStatus { status, .. } => Some(*status),
+            Self::Auth { status, .. } => *status,
             _ => None,
         }
     }

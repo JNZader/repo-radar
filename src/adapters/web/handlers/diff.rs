@@ -9,7 +9,7 @@ use crate::domain::diff::compute_diff;
 
 /// GET /diff — redirect to the latest two scans, or show an error.
 pub async fn diff_default(State(state): State<AppState>) -> Response {
-    let scans = match state.scan_store.list() {
+    let scans = match state.scan_store.list_usable() {
         Ok(s) => s,
         Err(e) => {
             let tmpl = ErrorTemplate {

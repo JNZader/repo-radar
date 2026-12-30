@@ -344,9 +344,8 @@ async fn fetch_search_repos(
     };
 
     let Some(token) = token.filter(|t| !t.is_empty()) else {
-        return Err(fail_all(SourceError::Auth(
-            "github_search requires a GitHub token (GITHUB_TOKEN, GH_TOKEN, or gh auth token)"
-                .into(),
+        return Err(fail_all(SourceError::auth(
+            "github_search requires a GitHub token (GITHUB_TOKEN, GH_TOKEN, or gh auth token)",
         )));
     };
 
@@ -565,9 +564,10 @@ async fn send_search(
             });
         }
         if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(SourceError::Auth(format!(
-                "GitHub API returned {status}: {body}"
-            )));
+            return Err(SourceError::auth_status(
+                status.as_u16(),
+                format!("GitHub API returned {status}: {body}"),
+            ));
         }
         return Err(SourceError::HttpStatus {
             status: status.as_u16(),
@@ -588,7 +588,10 @@ fn is_rate_limit_response(
     retry_after: Option<u32>,
     body: &str,
 ) -> bool {
-    if status != 403 && status != 429 {
+    if status == 429 {
+        return true;
+    }
+    if status != 403 {
         return false;
     }
     remaining == Some(0)
@@ -737,7 +740,7 @@ mod tests {
             options(vec![GitHubSearchQuery::Text("topic:cli".into())]),
         );
         let err = source.fetch().await.unwrap_err();
-        assert!(matches!(err, SourceError::Auth(_)));
+        assert!(matches!(err, SourceError::Auth { .. }));
         assert_eq!(err.kind(), "auth");
     }
 
@@ -905,11 +908,37 @@ mod tests {
             server.uri(),
         );
         let err = source.fetch().await.unwrap_err();
-        assert!(matches!(err, SourceError::Auth(_)), "got {err}");
+        assert!(matches!(err, SourceError::Auth { .. }), "got {err}");
+        assert_eq!(err.status(), Some(403));
         let status = source.fetch_status();
         assert!(status.sources_ok.is_empty());
         assert_eq!(status.sources_failed.len(), 1);
         assert_eq!(status.sources_failed[0].kind, "auth");
+        assert_eq!(status.sources_failed[0].status, Some(403));
+    }
+
+    #[tokio::test]
+    async fn bare_429_is_classified_as_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/repositories"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+
+        let source = GitHubSearchSource::new_with_base(
+            reqwest::Client::new(),
+            Some("test-token".into()),
+            options(vec![GitHubSearchQuery::Text("topic:cli".into())]),
+            server.uri(),
+        );
+        let err = source.fetch().await.unwrap_err();
+        assert!(
+            matches!(err, SourceError::RateLimited { status: 429, .. }),
+            "got {err}"
+        );
+        assert_eq!(err.status(), Some(429));
+        assert_eq!(err.kind(), "rate_limited");
     }
 
     #[tokio::test]

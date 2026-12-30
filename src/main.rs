@@ -660,7 +660,7 @@ async fn handle_report(
         config.general.data_dir.join("results"),
     );
 
-    let scans = store.list().into_diagnostic()?;
+    let scans = store.list_usable().into_diagnostic()?;
     if scans.is_empty() {
         eprintln!(
             "{} No cached scan results found. Run {} first.",
@@ -670,7 +670,7 @@ async fn handle_report(
         return Ok(());
     }
 
-    // Load the most recent scan
+    // Load the most recent usable scan, skipping runs where every source failed.
     let latest = &scans[0];
     let results = drop_ignored_cached(store.load(&latest.id).into_diagnostic()?, &config);
     info!(id = %latest.id, count = results.len(), "loaded cached scan results");
@@ -765,9 +765,10 @@ async fn handle_diff(
         config.general.data_dir.join("results"),
     );
 
-    let scans = store.list().into_diagnostic()?;
+    let all_scans = store.list().into_diagnostic()?;
+    let scans = store.list_usable().into_diagnostic()?;
 
-    if scans.len() < 2 {
+    if scans.len() < 2 && scan_a_id.is_none() && scan_b_id.is_none() {
         eprintln!(
             "{} Need at least 2 saved scans to diff. Run {} first.",
             "Error:".red().bold(),
@@ -776,9 +777,9 @@ async fn handle_diff(
         return Ok(());
     }
 
-    // Resolve IDs — default: second-latest vs latest (scans are newest-first)
+    // Resolve IDs — default: second-latest vs latest usable scans (newest-first)
     let meta_b = if let Some(id) = scan_b_id {
-        scans
+        all_scans
             .iter()
             .find(|s| s.id == id)
             .cloned()
@@ -788,7 +789,7 @@ async fn handle_diff(
     };
 
     let meta_a = if let Some(id) = scan_a_id {
-        scans
+        all_scans
             .iter()
             .find(|s| s.id == id)
             .cloned()
