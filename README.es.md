@@ -76,6 +76,7 @@ Flags:
 - `--format <json|markdown|console>` — formato usado al imprimir el ranking.
 - `--stdout` — imprime el ranking filtrado en stdout. Los logs van a stderr para que `--format json --stdout` sea JSON válido. Un delta vacío sigue emitiendo JSON con `"items": []` y código de salida 0. El JSON también incluye `sources_ok` y `sources_failed`. Si fallan todas las fuentes habilitadas, el proceso sale con código distinto de cero y escribe un error claro en stderr.
 - `--no-mark-seen` — corre el pipeline completo y emite el ranking sin escribir en `SeenStore` las URLs recién emitidas. `--only-new` sigue consultando el conjunto ya visto.
+- `--period <daily|weekly|monthly>` — sobrescribe la ventana trending de todas las fuentes `github_trending` en este scan. Los valores de config (`since` o `period`) no se modifican en disco.
 
 ### `ingest`
 
@@ -244,6 +245,7 @@ name = "Example Feed"
 type = "github_trending"
 language = "Rust"
 since = "daily"   # daily | weekly | monthly
+# period = "weekly"  # alias de `since`; `--period` en `scan` sobrescribe todas las fuentes trending
 
 [[sources]]
 type = "hackernews"
@@ -268,6 +270,60 @@ type = "github_releases"
 repos = ["rust-lang/rust"]
 limit = 10
 
+[[sources]]
+type = "github_search"
+created_within_days = 7
+monday_created_within_days = 14   # los lunes suma (14-7)=7 días a cada ventana de query
+min_stars = 10
+min_forks = 0
+require_license = true
+exclude_forks = true
+exclude_archived = true
+limit = 20                        # resultados por query
+
+# GitHub search rechaza OR entre calificadores (`topic:mcp OR topic:foo` → HTTP 422)
+# y no devuelve hits si se mezcla texto con `topic:` mediante OR. Usá un topic
+# por query, o términos de texto con `in:name,description,topics`.
+[[sources.queries]]
+name = "agents"
+query = "topic:ai-agents"
+
+[[sources.queries]]
+name = "mcp"
+query = "topic:mcp"
+
+[[sources.queries]]
+name = "mcp-protocol"
+query = "topic:model-context-protocol"
+
+[[sources.queries]]
+name = "mcp-text"
+query = "\"model context protocol\" in:name,description,topics"
+
+[[sources.queries]]
+name = "local-llms"
+query = "topic:ollama"
+
+[[sources.queries]]
+name = "llama-cpp"
+query = "topic:llama-cpp"
+
+[[sources.queries]]
+name = "agro-gis"
+query = "topic:gis"
+
+[[sources.queries]]
+name = "agriculture"
+query = "topic:agriculture"
+
+[[sources.queries]]
+name = "timeseries-iot"
+query = "topic:iot"
+
+[[sources.queries]]
+name = "devtools"
+query = "topic:developer-tools"
+
 # Proyectos propios manuales (privados, en GitLab o locales). Se fusionan con
 # los repos públicos de GitHub descubiertos por la API; las entradas de config
 # pueden sobrescribir metadata y subir `weight`.
@@ -285,6 +341,9 @@ weight = 1.2
 - `[[feeds]]` es la sintaxis legada solo-RSS y sigue soportada. `[[sources]]` es la sintaxis preferida para tipos de fuente mixtos. Ambas pueden convivir en un mismo archivo.
 - Los valores de config se validan al cargar: URLs de feed/fuente inválidas, formatos de reporter desconocidos, timeouts y tamaños de batch fuera de rango, y niveles de log desconocidos se reportan todos juntos. Los tokens de GitHub sospechosos o de placeholder generan una advertencia.
 - `REPO_RADAR_GITHUB_USERNAME` y `REPO_RADAR_GITHUB_TOKEN` se pueden omitir si la CLI de GitHub (`gh`) está instalada y autenticada — repo-radar recurre a `gh auth token` y `gh api user` para resolverlos.
+- `github_search` se autentica con `GITHUB_TOKEN` o `GH_TOKEN`, después con el token ya resuelto de repo-radar, y por último con `gh auth token`. Ante rate limit espera `X-RateLimit-Reset` si el reset es pronto; si no, registra la fuente en `sources_failed`. Las ventanas de creación usan fechas UTC y `created:>DATE`, así que el día límite queda fuera. Los lunes se suman `monday_created_within_days - created_within_days` días extra a la ventana por defecto y a cualquier `created_within_days` por query. No unas calificadores con `OR`; GitHub rechaza esas queries.
+- Las fuentes RSS/Atom siguen usando URLs de GitHub en el `<link>` de cada entrada. Si ese enlace no es un repositorio, repo-radar también extrae URLs `github.com/OWNER/REPO` de la descripción o el contenido.
+- Los scans cacheados en `data_dir/results/*.json` ahora incluyen `sources_ok` y `sources_failed` (nombre de fuente, tipo de error, status HTTP, mensaje, timestamp). Los archivos viejos sin esos campos se siguen leyendo.
 - El pipeline de KB corre automáticamente cuando `[kb] enabled = true`, o de forma ad hoc con `repo-radar scan --accumulate`.
 
 ## Variables de Entorno
@@ -292,6 +351,7 @@ weight = 1.2
 | Variable | Propósito |
 |---|---|
 | `REPO_RADAR_GITHUB_TOKEN` | Token de la API de GitHub para enriquecimiento de metadata, filtrado y cross-reference. Recurre a `gh auth token` si no está seteada. |
+| `GITHUB_TOKEN` / `GH_TOKEN` | Tokens preferidos para la fuente `github_search`. Recurre al token de repo-radar y a `gh auth token`. |
 | `REPO_RADAR_GITHUB_USERNAME` | Usuario de GitHub para matchear los hallazgos contra tus propios repositorios. Recurre a `gh api user` si no está seteada. |
 | `REPO_RADAR_DASHBOARD_TOKEN` | Bearer token opcional que, cuando está seteado, protege todas las rutas del dashboard. |
 | `REPO_RADAR_LLM_API_KEY` | API key opcional para LLM. Se carga en la config y se muestra (enmascarada) en la página de config del dashboard. Nota: las llamadas LLM de `compare`/KB se autentican con `[kb] llm_auth_token`, no con esta variable. |
@@ -321,6 +381,7 @@ Por default el servidor escucha en `127.0.0.1:3000`. Usá `repo-radar serve --ho
 | GitHub Skills | Repositorios que contienen archivos `SKILL.md` | `type = "github_skills"` |
 | Hugging Face | Modelos, datasets, Spaces y Daily Papers en tendencia | `type = "huggingface"` |
 | GitHub Releases | Feeds Atom de releases para repos `owner/repo` | `type = "github_releases"` |
+| GitHub Search | Búsqueda autenticada de repositorios a partir de queries fijas en TOML | `type = "github_search"` |
 
 Múltiples fuentes se ejecutan concurrentemente y se combinan; una sola fuente configurada se usa directamente, y sin fuentes se recurre a un no-op.
 

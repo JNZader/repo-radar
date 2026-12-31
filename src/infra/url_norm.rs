@@ -1,5 +1,42 @@
 use url::Url;
 
+/// First path segments on github.com that are site routes, not repository owners.
+const GITHUB_RESERVED_OWNERS: &[&str] = &[
+    "about",
+    "account",
+    "apps",
+    "collections",
+    "contact",
+    "customer-stories",
+    "dashboard",
+    "discussions",
+    "enterprise",
+    "events",
+    "explore",
+    "features",
+    "gist",
+    "issues",
+    "login",
+    "logout",
+    "marketplace",
+    "mobile",
+    "new",
+    "notifications",
+    "orgs",
+    "organizations",
+    "pricing",
+    "pulls",
+    "search",
+    "security",
+    "sessions",
+    "settings",
+    "sponsors",
+    "topics",
+    "trending",
+    "user-attachments",
+    "users",
+];
+
 const HF_RESERVED: &[&str] = &[
     "api",
     "blog",
@@ -195,6 +232,107 @@ pub fn urls_equivalent(a: &str, b: &str) -> bool {
     }
 }
 
+/// True when `owner` is a github.com site route rather than a user or org login.
+#[must_use]
+pub fn is_reserved_github_owner(owner: &str) -> bool {
+    GITHUB_RESERVED_OWNERS
+        .iter()
+        .any(|reserved| owner.eq_ignore_ascii_case(reserved))
+}
+
+/// True when `owner`/`repo` look like a real GitHub repository identity.
+#[must_use]
+pub fn is_github_repo_identity(owner: &str, repo: &str) -> bool {
+    !owner.is_empty()
+        && !repo.is_empty()
+        && !is_reserved_github_owner(owner)
+        && owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Canonical `https://github.com/owner/repo` URL when `url` identifies a repository.
+#[must_use]
+pub fn github_repo_url(url: &Url) -> Option<Url> {
+    let (owner, repo) = github_owner_repo(url)?;
+    Url::parse(&format!("https://github.com/{owner}/{repo}")).ok()
+}
+
+/// Extract unique GitHub repository URLs from HTML or plain text.
+///
+/// Matches `github.com/owner/repo` with optional scheme/`www`, extra path
+/// segments, query strings, and trailing punctuation. Reserved site routes
+/// such as `/sponsors/USER` are ignored. Results are normalized and deduplicated
+/// in first-seen order.
+#[must_use]
+pub fn extract_github_repos_from_text(text: &str) -> Vec<Url> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let lower = text.to_ascii_lowercase();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = lower[search_from..].find("github.com/") {
+        let host_at = search_from + rel;
+        if !is_exact_github_host_prefix(&lower, host_at) {
+            search_from = host_at + "github.com/".len();
+            continue;
+        }
+        let path_at = host_at + "github.com/".len();
+        let rest = &text[path_at..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';' | '|'
+                    )
+            })
+            .unwrap_or(rest.len());
+        let mut path = rest[..end].trim_end_matches(['.', ':', '!', '?']);
+        if let Some((before, _)) = path.split_once('#') {
+            path = before;
+        }
+        if let Some((before, _)) = path.split_once('?') {
+            path = before;
+        }
+        path = path.trim_matches('/');
+
+        let candidate = format!("https://github.com/{path}");
+        if let Ok(url) = Url::parse(&candidate)
+            && let Some(repo_url) = github_repo_url(&url)
+        {
+            let key = normalize_parsed_url(&repo_url);
+            if seen.insert(key) {
+                found.push(repo_url);
+            }
+        }
+
+        search_from = path_at;
+    }
+
+    found
+}
+
+/// True when the `github.com/` match is the host `github.com` or `www.github.com`.
+fn is_exact_github_host_prefix(lower: &str, host_at: usize) -> bool {
+    if host_at == 0 {
+        return true;
+    }
+    let before = &lower[..host_at];
+    if before.ends_with("www.") {
+        let www_at = before.len() - 4;
+        return www_at == 0 || !is_host_char(before.as_bytes()[www_at - 1]);
+    }
+    !is_host_char(before.as_bytes()[host_at - 1])
+}
+
+fn is_host_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-'
+}
+
 /// Parse `owner` and `repo` from a GitHub URL.
 #[must_use]
 pub fn github_owner_repo(url: &Url) -> Option<(String, String)> {
@@ -206,6 +344,9 @@ pub fn github_owner_repo(url: &Url) -> Option<(String, String)> {
     let owner = segments.next().filter(|s| !s.is_empty())?;
     let repo = segments.next().filter(|s| !s.is_empty())?;
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if !is_github_repo_identity(owner, repo) {
+        return None;
+    }
     Some((owner.to_string(), repo.to_string()))
 }
 
@@ -382,6 +523,73 @@ mod tests {
     fn empty_and_invalid_urls_return_none() {
         assert!(normalize_repo_url("").is_none());
         assert!(normalize_repo_url("not a url").is_none());
+    }
+
+    #[test]
+    fn github_reserved_owners_are_not_repositories() {
+        for raw in [
+            "https://github.com/sponsors/mattpocock",
+            "https://github.com/orgs/rust-lang",
+            "https://github.com/users/octocat",
+            "https://github.com/topics/rust",
+            "https://github.com/collections/clean-code",
+            "https://github.com/marketplace/actions/checkout",
+            "https://github.com/apps/github-actions",
+            "https://github.com/settings/profile",
+            "https://github.com/user-attachments/assets/abc",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                github_owner_repo(&url).is_none(),
+                "{raw} should not parse as a repository"
+            );
+        }
+        let repo = Url::parse("https://github.com/mattpocock/skills").unwrap();
+        assert_eq!(
+            github_owner_repo(&repo),
+            Some(("mattpocock".into(), "skills".into()))
+        );
+    }
+
+    #[test]
+    fn extract_github_repos_from_html_and_text() {
+        let text = r#"
+            GitHub Repository: https://github.com/companion-inc/feynman.
+            Also see <a href="https://www.github.com/Omnigent-AI/omnigent/tree/main">code</a>
+            and https://github.com/sponsors/obra plus https://github.com/topics/rust
+            duplicate https://github.com/companion-inc/feynman
+        "#;
+        let repos = extract_github_repos_from_text(text);
+        let urls: Vec<_> = repos.iter().map(url::Url::as_str).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://github.com/companion-inc/feynman",
+                "https://github.com/Omnigent-AI/omnigent",
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_github_repos_requires_exact_github_host() {
+        let text = r#"
+            https://docs.github.com/en/get-started
+            https://gist.github.com/octocat/aa5a315d61ae9438b18d
+            https://api.github.com/repos/cli/cli
+            https://github.com/user-attachments/assets/abc123
+            https://notgithub.com/owner/repo
+            https://github.com/cli/cli
+            www.github.com/BurntSushi/ripgrep
+        "#;
+        let repos = extract_github_repos_from_text(text);
+        let urls: Vec<_> = repos.iter().map(url::Url::as_str).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://github.com/cli/cli",
+                "https://github.com/BurntSushi/ripgrep",
+            ]
+        );
     }
 
     #[test]

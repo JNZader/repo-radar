@@ -84,7 +84,7 @@ impl AppConfig {
                     }
                 }
                 SourceConfig::GitHubTrending { since, .. } => {
-                    if !["daily", "weekly", "monthly"].contains(&since.as_str()) {
+                    if !is_valid_trending_period(since) {
                         errors.push(format!(
                             "sources[{i}].since '{since}' is not valid (expected: daily, weekly, monthly)"
                         ));
@@ -154,6 +154,80 @@ impl AppConfig {
                         if !valid {
                             errors.push(format!(
                                 "sources[{i}] github_releases repo '{repo}' must be owner/repo"
+                            ));
+                        }
+                    }
+                }
+                SourceConfig::GitHubSearch {
+                    queries,
+                    created_within_days,
+                    monday_created_within_days,
+                    limit,
+                    ..
+                } => {
+                    if queries.is_empty() {
+                        errors.push(format!(
+                            "sources[{i}] github_search must list at least one query"
+                        ));
+                    }
+                    if *created_within_days == 0 {
+                        errors.push(format!(
+                            "sources[{i}] github_search created_within_days must be > 0"
+                        ));
+                    }
+                    if *created_within_days
+                        > crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                    {
+                        errors.push(format!(
+                            "sources[{i}] github_search created_within_days {created_within_days} exceeds maximum of {}",
+                            crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                        ));
+                    }
+                    if monday_created_within_days.is_some_and(|days| days == 0) {
+                        errors.push(format!(
+                            "sources[{i}] github_search monday_created_within_days must be > 0"
+                        ));
+                    }
+                    if monday_created_within_days.is_some_and(|days| {
+                        days > crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                    }) {
+                        errors.push(format!(
+                            "sources[{i}] github_search monday_created_within_days exceeds maximum of {}",
+                            crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                        ));
+                    }
+                    if *limit == 0 {
+                        errors.push(format!("sources[{i}] github_search limit must be > 0"));
+                    }
+                    if *limit > 100 {
+                        errors.push(format!(
+                            "sources[{i}] github_search limit {limit} exceeds maximum of 100"
+                        ));
+                    }
+                    for (qi, query) in queries.iter().enumerate() {
+                        if query.query_text().trim().is_empty() {
+                            errors.push(format!(
+                                "sources[{i}] github_search queries[{qi}] must not be empty"
+                            ));
+                        }
+                        if query.created_within_days().is_some_and(|days| days == 0) {
+                            errors.push(format!(
+                                "sources[{i}] github_search queries[{qi}].created_within_days must be > 0"
+                            ));
+                        }
+                        if query.created_within_days().is_some_and(|days| {
+                            days > crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                        }) {
+                            errors.push(format!(
+                                "sources[{i}] github_search queries[{qi}].created_within_days exceeds maximum of {}",
+                                crate::adapters::source::github_search::MAX_CREATED_WITHIN_DAYS
+                            ));
+                        }
+                        if crate::adapters::source::github_search::query_has_or_with_qualifiers(
+                            query.query_text(),
+                        ) {
+                            errors.push(format!(
+                                "sources[{i}] github_search queries[{qi}] uses OR with a qualifier; use one topic per query or text terms with in:name,description,topics"
                             ));
                         }
                     }
@@ -309,7 +383,8 @@ pub enum SourceConfig {
         #[serde(default)]
         language: Option<String>,
         /// Trending period: "daily", "weekly", or "monthly".
-        #[serde(default = "default_trending_since")]
+        /// Accepts `since` (legacy) or `period`.
+        #[serde(default = "default_trending_since", alias = "period")]
         since: String,
     },
     /// HackerNews stories with GitHub links. Defaults to Show HN.
@@ -354,6 +429,92 @@ pub enum SourceConfig {
         #[serde(default = "default_releases_limit")]
         limit: usize,
     },
+    /// Authenticated GitHub repository search with fixed queries.
+    #[serde(rename = "github_search")]
+    GitHubSearch {
+        /// Search queries. Each item may be a string or a table with `query`.
+        queries: Vec<GitHubSearchQuery>,
+        /// Created-within window in days (default: 7).
+        #[serde(default = "default_search_created_within_days")]
+        created_within_days: u32,
+        /// Optional Monday override for the created-within window (e.g. 14).
+        #[serde(default)]
+        monday_created_within_days: Option<u32>,
+        /// Minimum stars qualifier appended to each query.
+        #[serde(default)]
+        min_stars: Option<u64>,
+        /// Minimum forks qualifier appended to each query.
+        #[serde(default)]
+        min_forks: Option<u64>,
+        /// Drop results whose license is missing or unrecognized.
+        #[serde(default)]
+        require_license: bool,
+        /// Append `fork:false` (default: true).
+        #[serde(default = "default_true")]
+        exclude_forks: bool,
+        /// Append `archived:false` (default: true).
+        #[serde(default = "default_true")]
+        exclude_archived: bool,
+        /// Maximum results per query (default: 30, max 100).
+        #[serde(default = "default_search_limit")]
+        limit: usize,
+    },
+}
+
+/// One GitHub repository search query.
+///
+/// TOML may use a bare string or a table:
+/// ```toml
+/// queries = ["topic:mcp"]
+/// # or
+/// [[sources.queries]]
+/// name = "mcp"
+/// query = "topic:mcp"
+/// created_within_days = 14
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GitHubSearchQuery {
+    Text(String),
+    Spec {
+        query: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        created_within_days: Option<u32>,
+    },
+}
+
+impl GitHubSearchQuery {
+    /// Query string sent to the GitHub search API.
+    #[must_use]
+    pub fn query_text(&self) -> &str {
+        match self {
+            Self::Text(query) => query,
+            Self::Spec { query, .. } => query,
+        }
+    }
+
+    /// Optional label recorded on fetched entries.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => None,
+            Self::Spec { name, .. } => name.as_deref(),
+        }
+    }
+
+    /// Optional per-query created-within override.
+    #[must_use]
+    pub fn created_within_days(&self) -> Option<u32> {
+        match self {
+            Self::Text(_) => None,
+            Self::Spec {
+                created_within_days,
+                ..
+            } => *created_within_days,
+        }
+    }
 }
 
 const fn default_skills_limit() -> usize {
@@ -382,6 +543,45 @@ const fn default_hf_limit() -> usize {
 
 const fn default_releases_limit() -> usize {
     10
+}
+
+const fn default_search_limit() -> usize {
+    30
+}
+
+const fn default_search_created_within_days() -> u32 {
+    7
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// True when `period` is a supported GitHub trending window.
+#[must_use]
+pub fn is_valid_trending_period(period: &str) -> bool {
+    matches!(period, "daily" | "weekly" | "monthly")
+}
+
+impl AppConfig {
+    /// Override every `github_trending` source period (`daily`/`weekly`/`monthly`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `PipelineError::Config` when `period` is not a supported value.
+    pub fn apply_trending_period(&mut self, period: &str) -> Result<(), PipelineError> {
+        if !is_valid_trending_period(period) {
+            return Err(PipelineError::Config(format!(
+                "trending period '{period}' is not valid (expected: daily, weekly, monthly)"
+            )));
+        }
+        for source in &mut self.sources {
+            if let SourceConfig::GitHubTrending { since, .. } = source {
+                *since = period.to_string();
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Filtering criteria for discovered repos.
@@ -779,6 +979,21 @@ own_repos = []          # paths to repoforge JSON exports
 # type = "github_releases"
 # repos = ["rust-lang/rust"]
 # limit = 10
+
+# [[sources]]
+# type = "github_search"
+# created_within_days = 7
+# monday_created_within_days = 14  # Mondays add the extra days to every query window
+# min_stars = 10
+# require_license = true
+# exclude_forks = true
+# exclude_archived = true
+# limit = 30
+# queries = [
+#   "topic:ai-agents",
+#   "topic:mcp",
+# ]
+# Do not join qualifiers with OR (`topic:mcp OR topic:foo` is rejected by GitHub).
 
 # Reporter output
 [reporter]
@@ -1498,5 +1713,159 @@ limit = 15
             }
             other => panic!("expected HackerNews, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn source_config_github_trending_period_alias() {
+        let toml_str = r#"
+[[sources]]
+type = "github_trending"
+period = "monthly"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        match &config.sources[0] {
+            SourceConfig::GitHubTrending { since, .. } => assert_eq!(since, "monthly"),
+            other => panic!("expected GitHubTrending, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_config_github_search_parses() {
+        let toml_str = r#"
+[[sources]]
+type = "github_search"
+created_within_days = 7
+monday_created_within_days = 14
+min_stars = 20
+min_forks = 2
+require_license = true
+exclude_forks = true
+exclude_archived = true
+limit = 15
+queries = [
+  "topic:ai-agents",
+  { name = "mcp", query = "topic:mcp", created_within_days = 3 },
+]
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        match &config.sources[0] {
+            SourceConfig::GitHubSearch {
+                queries,
+                created_within_days,
+                monday_created_within_days,
+                min_stars,
+                min_forks,
+                require_license,
+                exclude_forks,
+                exclude_archived,
+                limit,
+            } => {
+                assert_eq!(queries.len(), 2);
+                assert_eq!(queries[0].query_text(), "topic:ai-agents");
+                assert_eq!(queries[1].query_text(), "topic:mcp");
+                assert_eq!(queries[1].name(), Some("mcp"));
+                assert_eq!(queries[1].created_within_days(), Some(3));
+                assert_eq!(*created_within_days, 7);
+                assert_eq!(*monday_created_within_days, Some(14));
+                assert_eq!(*min_stars, Some(20));
+                assert_eq!(*min_forks, Some(2));
+                assert!(*require_license);
+                assert!(*exclude_forks);
+                assert!(*exclude_archived);
+                assert_eq!(*limit, 15);
+            }
+            other => panic!("expected GitHubSearch, got {other:?}"),
+        }
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn source_config_github_search_defaults() {
+        let toml_str = r#"
+[[sources]]
+type = "github_search"
+queries = ["topic:cli"]
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        match &config.sources[0] {
+            SourceConfig::GitHubSearch {
+                created_within_days,
+                exclude_forks,
+                exclude_archived,
+                limit,
+                require_license,
+                ..
+            } => {
+                assert_eq!(*created_within_days, 7);
+                assert!(*exclude_forks);
+                assert!(*exclude_archived);
+                assert_eq!(*limit, 30);
+                assert!(!*require_license);
+            }
+            other => panic!("expected GitHubSearch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_empty_github_search_queries() {
+        let mut config = AppConfig::default();
+        config.sources.push(SourceConfig::GitHubSearch {
+            queries: vec![],
+            created_within_days: 7,
+            monday_created_within_days: None,
+            min_stars: None,
+            min_forks: None,
+            require_license: false,
+            exclude_forks: true,
+            exclude_archived: true,
+            limit: 30,
+        });
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("at least one query"), "error was: {err}");
+    }
+
+    #[test]
+    fn apply_trending_period_overrides_since() {
+        let mut config = AppConfig::default();
+        config.sources.push(SourceConfig::GitHubTrending {
+            language: None,
+            since: "daily".into(),
+        });
+        config.apply_trending_period("weekly").unwrap();
+        match &config.sources[0] {
+            SourceConfig::GitHubTrending { since, .. } => assert_eq!(since, "weekly"),
+            other => panic!("expected GitHubTrending, got {other:?}"),
+        }
+        assert!(config.apply_trending_period("yearly").is_err());
+    }
+
+    #[test]
+    fn validate_rejects_or_between_github_search_qualifiers() {
+        let toml_str = r#"
+[[sources]]
+type = "github_search"
+queries = ["topic:mcp OR topic:model-context-protocol"]
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("OR with a qualifier"), "error was: {err}");
+    }
+
+    #[test]
+    fn validate_rejects_overflowing_created_within_days() {
+        let mut config = AppConfig::default();
+        config.sources.push(SourceConfig::GitHubSearch {
+            queries: vec![crate::config::GitHubSearchQuery::Text("topic:cli".into())],
+            created_within_days: u32::MAX,
+            monday_created_within_days: None,
+            min_stars: None,
+            min_forks: None,
+            require_license: false,
+            exclude_forks: true,
+            exclude_archived: true,
+            limit: 30,
+        });
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("exceeds maximum"), "error was: {err}");
     }
 }

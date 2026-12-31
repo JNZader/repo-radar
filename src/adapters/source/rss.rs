@@ -9,6 +9,7 @@ use crate::config::FeedConfig;
 use crate::domain::model::FeedEntry;
 use crate::domain::source::Source;
 use crate::infra::error::SourceError;
+use crate::infra::url_norm::{extract_github_repos_from_text, github_repo_url};
 
 /// Fetches entries from one or more RSS/Atom feeds and extracts GitHub repo URLs.
 pub struct RssSource {
@@ -114,28 +115,49 @@ async fn fetch_single_feed(
     for entry in feed_entries {
         let title = entry.title.map_or_else(|| entry.id.clone(), |t| t.content);
 
-        // Extract GitHub URL: prefer rel="related" links pointing to github.com,
-        // then fall back to any link pointing to github.com.
-        let github_url = extract_github_url(&entry.links);
-
-        let Some(repo_url) = github_url else {
-            continue;
-        };
-
         let description = entry
             .summary
-            .map(|s| s.content)
-            .or_else(|| entry.content.and_then(|c| c.body));
+            .as_ref()
+            .map(|s| s.content.clone())
+            .or_else(|| entry.content.as_ref().and_then(|c| c.body.clone()));
+        let content_body = entry.content.as_ref().and_then(|c| c.body.clone());
+
+        // Extract GitHub URL: prefer rel="related" links pointing to github.com,
+        // then fall back to any link pointing to github.com. If the entry link
+        // is not a repository, also scan description/content (HTML or text).
+        let mut repo_urls = Vec::new();
+        if let Some(github_url) = extract_github_url(&entry.links) {
+            repo_urls.push(github_url);
+        } else {
+            if let Some(ref text) = description {
+                repo_urls.extend(extract_github_repos_from_text(text));
+            }
+            if let Some(ref text) = content_body
+                && description.as_deref() != Some(text.as_str())
+            {
+                for url in extract_github_repos_from_text(text) {
+                    if !repo_urls.iter().any(|existing| existing == &url) {
+                        repo_urls.push(url);
+                    }
+                }
+            }
+        }
+
+        if repo_urls.is_empty() {
+            continue;
+        }
 
         let published = entry.published.or(entry.updated);
 
-        entries.push(FeedEntry {
-            title,
-            repo_url,
-            description,
-            published,
-            source_name: feed_name.to_string(),
-        });
+        for repo_url in repo_urls {
+            entries.push(FeedEntry {
+                title: title.clone(),
+                repo_url,
+                description: description.clone(),
+                published,
+                source_name: feed_name.to_string(),
+            });
+        }
     }
 
     Ok(entries)
@@ -153,6 +175,7 @@ fn extract_github_url(links: &[feed_rs::model::Link]) -> Option<Url> {
             && let Ok(url) = Url::parse(&link.href)
             && is_github_repo_url(&url)
         {
+            // Keep the original link so release tags stay distinct identities.
             return Some(url);
         }
     }
@@ -171,10 +194,7 @@ fn extract_github_url(links: &[feed_rs::model::Link]) -> Option<Url> {
 
 /// Check if a URL points to a GitHub repository (github.com/owner/repo).
 fn is_github_repo_url(url: &Url) -> bool {
-    url.host_str() == Some("github.com")
-        && url
-            .path_segments()
-            .is_some_and(|mut s| s.next().is_some() && s.next().is_some())
+    github_repo_url(url).is_some()
 }
 
 #[cfg(test)]
@@ -396,5 +416,171 @@ mod tests {
 
         let result = extract_github_url(&links);
         assert_eq!(result.unwrap().as_str(), "https://github.com/fallback/repo");
+    }
+
+    fn description_only_rss() -> String {
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Description repos</title>
+    <link>https://example.com</link>
+    <item>
+      <title>plain-text-repo</title>
+      <link>https://example.com/posts/plain</link>
+      <description>GitHub Repository: https://github.com/companion-inc/feynman</description>
+    </item>
+    <item>
+      <title>html-description-repo</title>
+      <link>https://example.com/posts/html</link>
+      <description>&lt;p&gt;See &lt;a href="https://github.com/owner/html-repo"&gt;html-repo&lt;/a&gt;&lt;/p&gt;</description>
+    </item>
+    <item>
+      <title>content-repo</title>
+      <link>https://example.com/posts/content</link>
+      <description>No repo in the summary</description>
+      <content:encoded xmlns:content="http://purl.org/rss/1.0/modules/content/">&lt;p&gt;Code: https://github.com/owner/content-repo/tree/main&lt;/p&gt;</content:encoded>
+    </item>
+    <item>
+      <title>duplicate-and-sponsors</title>
+      <link>https://example.com/posts/dup</link>
+      <description>https://github.com/owner/dup and https://github.com/owner/dup again. Sponsor: https://github.com/sponsors/owner. Second repo https://github.com/other/tool</description>
+    </item>
+    <item>
+      <title>link-element-wins</title>
+      <link>https://github.com/owner/from-link</link>
+      <description>Also mentions https://github.com/owner/from-description</description>
+    </item>
+  </channel>
+</rss>"#
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn extracts_github_urls_from_description_and_content() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/desc.xml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(description_only_rss()))
+            .mount(&server)
+            .await;
+
+        let feeds = vec![FeedConfig {
+            url: format!("{}/desc.xml", server.uri()),
+            name: Some("desc-feed".into()),
+            limit: None,
+        }];
+        let source = RssSource::new(feeds, reqwest::Client::new());
+        let entries = source.fetch().await.unwrap();
+        let urls: Vec<_> = entries.iter().map(|e| e.repo_url.as_str()).collect();
+
+        assert!(urls.contains(&"https://github.com/companion-inc/feynman"));
+        assert!(urls.contains(&"https://github.com/owner/html-repo"));
+        assert!(urls.contains(&"https://github.com/owner/content-repo"));
+        assert!(urls.contains(&"https://github.com/owner/dup"));
+        assert!(urls.contains(&"https://github.com/other/tool"));
+        assert!(urls.contains(&"https://github.com/owner/from-link"));
+        assert!(
+            !urls.contains(&"https://github.com/owner/from-description"),
+            "link-element GitHub URL should keep existing behavior: {urls:?}"
+        );
+        assert!(
+            !urls.iter().any(|u| u.contains("/sponsors/")),
+            "sponsors URLs must be ignored: {urls:?}"
+        );
+        assert_eq!(
+            urls.iter()
+                .filter(|u| **u == "https://github.com/owner/dup")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_opensourceprojects_rss_fixture() {
+        let server = MockServer::start().await;
+        let fixture = include_str!("../../../tests/fixtures/opensourceprojects_rss.xml");
+        Mock::given(method("GET"))
+            .and(path("/rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(fixture))
+            .mount(&server)
+            .await;
+
+        let feeds = vec![FeedConfig {
+            url: format!("{}/rss", server.uri()),
+            name: Some("opensourceprojects".into()),
+            limit: None,
+        }];
+        let source = RssSource::new(feeds, reqwest::Client::new());
+        let entries = source.fetch().await.unwrap();
+        assert!(
+            entries.len() >= 10,
+            "expected repos from description text, got {}",
+            entries.len()
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| { e.repo_url.as_str() == "https://github.com/companion-inc/feynman" })
+        );
+        assert!(entries.iter().all(|e| {
+            e.repo_url.host_str() == Some("github.com") && e.source_name == "opensourceprojects"
+        }));
+    }
+
+    #[tokio::test]
+    async fn preserves_release_tag_urls_from_link_element() {
+        let server = MockServer::start().await;
+        let fixture = include_str!("../../../tests/fixtures/github_releases.atom");
+        Mock::given(method("GET"))
+            .and(path("/releases.atom"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(fixture))
+            .mount(&server)
+            .await;
+
+        let feeds = vec![FeedConfig {
+            url: format!("{}/releases.atom", server.uri()),
+            name: Some("releases:cli/cli".into()),
+            limit: Some(10),
+        }];
+        let source = RssSource::new(feeds, reqwest::Client::new());
+        let entries = source.fetch().await.unwrap();
+        assert!(
+            entries.len() >= 3,
+            "expected one entry per release tag, got {}",
+            entries.len()
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.repo_url.as_str().contains("/releases/tag/")),
+            "release tag identity must be preserved: {:?}",
+            entries
+                .iter()
+                .map(|e| e.repo_url.as_str())
+                .collect::<Vec<_>>()
+        );
+        let unique: std::collections::HashSet<_> =
+            entries.iter().map(|e| e.repo_url.as_str()).collect();
+        assert_eq!(unique.len(), entries.len());
+        assert!(entries.iter().any(|e| {
+            e.repo_url.as_str() == "https://github.com/cli/cli/releases/tag/v2.108.0"
+        }));
+    }
+
+    #[tokio::test]
+    async fn link_element_release_url_is_not_canonicalized() {
+        let links = vec![feed_rs::model::Link {
+            href: "https://github.com/cli/cli/releases/tag/v2.108.0".into(),
+            rel: Some("alternate".into()),
+            media_type: Some("text/html".into()),
+            href_lang: None,
+            title: None,
+            length: None,
+        }];
+        let result = extract_github_url(&links).unwrap();
+        assert_eq!(
+            result.as_str(),
+            "https://github.com/cli/cli/releases/tag/v2.108.0"
+        );
     }
 }

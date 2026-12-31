@@ -87,12 +87,14 @@ async fn main() -> Result<()> {
             ref format,
             stdout,
             no_mark_seen,
+            ref period,
         } => {
             handle_scan(
                 cli.config.as_deref(),
                 dry_run,
                 accumulate,
                 kb_path.clone(),
+                period.clone(),
                 BotFlags {
                     only_new,
                     top,
@@ -242,6 +244,7 @@ async fn handle_scan(
     dry_run: bool,
     accumulate: bool,
     kb_path_override: Option<std::path::PathBuf>,
+    period_override: Option<String>,
     flags: BotFlags,
 ) -> Result<()> {
     // Check if config exists; if not, show first-run message (REQ-10)
@@ -268,8 +271,12 @@ async fn handle_scan(
 
     flags.validate().map_err(|e| miette::miette!("{e}"))?;
 
-    let config = load_config(config_path_override).into_diagnostic()?;
+    let mut config = load_config(config_path_override).into_diagnostic()?;
     info!("config loaded");
+
+    if let Some(ref period) = period_override {
+        config.apply_trending_period(period).into_diagnostic()?;
+    }
 
     if dry_run {
         if flags.wants_stdout() && flags.output_format("json") == "json" {
@@ -409,7 +416,13 @@ async fn handle_scan(
         .into_diagnostic()?;
 
         let (pipeline_report, crossref_results, kb_report) =
-            pipeline.run_with_kb(&kb_pipeline).await.into_diagnostic()?;
+            match pipeline.run_with_kb(&kb_pipeline).await {
+                Ok(result) => result,
+                Err(e) => {
+                    persist_failed_scan_results(&config, &pipeline.last_source_status());
+                    return Err(e).into_diagnostic();
+                }
+            };
 
         let kb_msg = format!(
             "\n{}\n{kb_report}",
@@ -423,7 +436,13 @@ async fn handle_scan(
 
         (pipeline_report, crossref_results)
     } else {
-        pipeline.run().await.into_diagnostic()?
+        match pipeline.run().await {
+            Ok(result) => result,
+            Err(e) => {
+                persist_failed_scan_results(&config, &pipeline.last_source_status());
+                return Err(e).into_diagnostic();
+            }
+        }
     };
 
     let kb_path = resolve_kb_path(&config, kb_path_override.as_deref());
@@ -464,7 +483,11 @@ async fn handle_scan(
     let store = repo_radar::infra::scan_store::ScanResultStore::new(
         config.general.data_dir.join("results"),
     );
-    if let Err(e) = store.save(&cached) {
+    if let Err(e) = store.save_with_sources(
+        &cached,
+        &report.source_status.sources_ok,
+        &report.source_status.sources_failed,
+    ) {
         eprintln!(
             "{} Failed to cache scan results: {e}",
             "Warning:".yellow().bold()
@@ -637,7 +660,7 @@ async fn handle_report(
         config.general.data_dir.join("results"),
     );
 
-    let scans = store.list().into_diagnostic()?;
+    let scans = store.list_usable().into_diagnostic()?;
     if scans.is_empty() {
         eprintln!(
             "{} No cached scan results found. Run {} first.",
@@ -647,7 +670,7 @@ async fn handle_report(
         return Ok(());
     }
 
-    // Load the most recent scan
+    // Load the most recent usable scan, skipping runs where every source failed.
     let latest = &scans[0];
     let results = drop_ignored_cached(store.load(&latest.id).into_diagnostic()?, &config);
     info!(id = %latest.id, count = results.len(), "loaded cached scan results");
@@ -742,9 +765,10 @@ async fn handle_diff(
         config.general.data_dir.join("results"),
     );
 
-    let scans = store.list().into_diagnostic()?;
+    let all_scans = store.list().into_diagnostic()?;
+    let scans = store.list_usable().into_diagnostic()?;
 
-    if scans.len() < 2 {
+    if scans.len() < 2 && scan_a_id.is_none() && scan_b_id.is_none() {
         eprintln!(
             "{} Need at least 2 saved scans to diff. Run {} first.",
             "Error:".red().bold(),
@@ -753,9 +777,9 @@ async fn handle_diff(
         return Ok(());
     }
 
-    // Resolve IDs — default: second-latest vs latest (scans are newest-first)
+    // Resolve IDs — default: second-latest vs latest usable scans (newest-first)
     let meta_b = if let Some(id) = scan_b_id {
-        scans
+        all_scans
             .iter()
             .find(|s| s.id == id)
             .cloned()
@@ -765,7 +789,7 @@ async fn handle_diff(
     };
 
     let meta_a = if let Some(id) = scan_a_id {
-        scans
+        all_scans
             .iter()
             .find(|s| s.id == id)
             .cloned()
@@ -1213,6 +1237,26 @@ async fn handle_ingest(
     }
 
     Ok(())
+}
+
+fn persist_failed_scan_results(
+    config: &repo_radar::config::AppConfig,
+    status: &repo_radar::domain::source::SourceFetchStatus,
+) {
+    let store = repo_radar::infra::scan_store::ScanResultStore::new(
+        config.general.data_dir.join("results"),
+    );
+    if let Err(e) = store.save_with_sources(&[], &status.sources_ok, &status.sources_failed) {
+        eprintln!(
+            "{} Failed to cache scan failure history: {e}",
+            "Warning:".yellow().bold()
+        );
+    } else {
+        info!(
+            failed = status.sources_failed.len(),
+            "scan failure history cached"
+        );
+    }
 }
 
 fn handle_mark_seen(

@@ -80,6 +80,8 @@ where
     own_repos: Option<Vec<OwnRepoSummary>>,
     /// When false, the caller marks seen URLs after ranking/output filtering.
     persist_seen: bool,
+    /// Fetch outcomes from the most recent run, including failed source fetches.
+    last_source_status: SourceFetchStatus,
 }
 
 impl<S, F, C, A, X, R> Pipeline<S, F, C, A, X, R>
@@ -114,7 +116,35 @@ where
             analyzer_config: AnalyzerConfig::default(),
             own_repos: None,
             persist_seen: true,
+            last_source_status: SourceFetchStatus::default(),
         }
+    }
+
+    /// Per-source outcomes from the most recent [`Self::run`] or [`Self::run_with_kb`].
+    #[must_use]
+    pub fn last_source_status(&self) -> SourceFetchStatus {
+        self.last_source_status.clone()
+    }
+
+    fn capture_source_status(&mut self, fetch_error: Option<&crate::infra::error::SourceError>) {
+        let mut status = self.source.fetch_status();
+        if let Some(error) = fetch_error
+            && status.sources_failed.is_empty()
+        {
+            // Default fetch_status() reports the source as OK even after fetch()
+            // returned an error. Record the failure and drop the misleading OK.
+            status.sources_ok.retain(|name| name != self.source.name());
+            if self.source.name() == "multi" {
+                status.sources_ok.clear();
+            }
+            status
+                .sources_failed
+                .push(crate::domain::source::SourceFailure::from_error(
+                    self.source.name(),
+                    error,
+                ));
+        }
+        self.last_source_status = status;
     }
 
     /// Control whether the pipeline marks processed URLs as seen.
@@ -166,8 +196,10 @@ where
     ) -> Result<(PipelineReport, Vec<crate::domain::model::CrossRefResult>), PipelineError> {
         self.emit_progress("fetch", 10, "Fetching feeds...");
         info!("fetching entries from source");
-        let entries = self.source.fetch().await?;
-        let source_status = self.source.fetch_status();
+        let fetch_result = self.source.fetch().await;
+        self.capture_source_status(fetch_result.as_ref().err());
+        let entries = fetch_result?;
+        let source_status = self.last_source_status.clone();
         if source_status.all_failed() {
             return Err(PipelineError::Source(
                 crate::infra::error::SourceError::AllFailed(source_status.failure_summary()),
@@ -328,8 +360,10 @@ where
     > {
         self.emit_progress("fetch", 10, "Fetching feeds...");
         info!("fetching entries from source");
-        let entries = self.source.fetch().await?;
-        let source_status = self.source.fetch_status();
+        let fetch_result = self.source.fetch().await;
+        self.capture_source_status(fetch_result.as_ref().err());
+        let entries = fetch_result?;
+        let source_status = self.last_source_status.clone();
         if source_status.all_failed() {
             return Err(PipelineError::Source(
                 crate::infra::error::SourceError::AllFailed(source_status.failure_summary()),
@@ -697,6 +731,103 @@ mod tests {
             matches!(err, PipelineError::Source(_)),
             "expected PipelineError::Source, got: {err}"
         );
+        let status = pipeline.last_source_status();
+        assert!(
+            status.sources_ok.is_empty(),
+            "failed source must not stay in sources_ok: {status:?}"
+        );
+        assert_eq!(status.sources_failed.len(), 1);
+        assert_eq!(status.sources_failed[0].source, "failing-source");
+        assert_eq!(status.sources_failed[0].kind, "parse_failed");
+    }
+
+    #[tokio::test]
+    async fn pipeline_records_single_rss_fetch_failure() {
+        use crate::adapters::analyzer::NoopAnalyzer;
+        use crate::adapters::categorizer::NoopCategorizer;
+        use crate::adapters::crossref::NoopCrossRef;
+        use crate::adapters::filter::NoopFilter;
+        use crate::adapters::reporter::NoopReporter;
+        use crate::adapters::source::{RssSource, SourceAdapter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen = SeenStore::load(&dir.path().join("seen.json")).unwrap();
+        let source = SourceAdapter::Rss(RssSource::new(
+            vec![crate::config::FeedConfig {
+                url: "http://127.0.0.1:1/missing.xml".into(),
+                name: Some("broken".into()),
+                limit: None,
+            }],
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_millis(200))
+                .build()
+                .unwrap(),
+        ));
+        let mut pipeline = Pipeline::new(
+            source,
+            NoopFilter,
+            NoopCategorizer,
+            NoopAnalyzer,
+            NoopCrossRef,
+            NoopReporter,
+            seen,
+            None,
+        );
+        assert!(pipeline.run().await.is_err());
+        let status = pipeline.last_source_status();
+        assert!(status.sources_ok.is_empty(), "{status:?}");
+        assert_eq!(status.sources_failed.len(), 1);
+        assert_eq!(status.sources_failed[0].source, "rss");
+    }
+
+    #[tokio::test]
+    async fn pipeline_records_multi_source_total_failure() {
+        use crate::adapters::analyzer::NoopAnalyzer;
+        use crate::adapters::categorizer::NoopCategorizer;
+        use crate::adapters::crossref::NoopCrossRef;
+        use crate::adapters::filter::NoopFilter;
+        use crate::adapters::reporter::NoopReporter;
+        use crate::adapters::source::{MultiSource, RssSource, SourceAdapter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen = SeenStore::load(&dir.path().join("seen.json")).unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let source = SourceAdapter::Multi(MultiSource::new(vec![
+            SourceAdapter::Rss(RssSource::new(
+                vec![crate::config::FeedConfig {
+                    url: "http://127.0.0.1:1/a.xml".into(),
+                    name: Some("a".into()),
+                    limit: None,
+                }],
+                client.clone(),
+            )),
+            SourceAdapter::Rss(RssSource::new(
+                vec![crate::config::FeedConfig {
+                    url: "http://127.0.0.1:1/b.xml".into(),
+                    name: Some("b".into()),
+                    limit: None,
+                }],
+                client,
+            )),
+        ]));
+        let mut pipeline = Pipeline::new(
+            source,
+            NoopFilter,
+            NoopCategorizer,
+            NoopAnalyzer,
+            NoopCrossRef,
+            NoopReporter,
+            seen,
+            None,
+        );
+        assert!(pipeline.run().await.is_err());
+        let status = pipeline.last_source_status();
+        assert!(status.sources_ok.is_empty(), "{status:?}");
+        assert_eq!(status.sources_failed.len(), 2);
+        assert!(status.sources_failed.iter().all(|f| f.source == "rss"));
     }
 
     #[tokio::test]

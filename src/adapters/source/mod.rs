@@ -1,5 +1,6 @@
 #![allow(clippy::manual_async_fn)] // Trait uses RPITIT pattern, impls must match
 
+pub mod github_search;
 pub mod github_skills;
 pub mod github_trending;
 pub mod hackernews;
@@ -16,6 +17,7 @@ use crate::domain::model::FeedEntry;
 use crate::domain::source::{Source, SourceFailure, SourceFetchStatus};
 use crate::infra::error::SourceError;
 
+pub use self::github_search::{GitHubSearchOptions, GitHubSearchSource};
 pub use self::github_skills::GitHubSkillsSource;
 pub use self::github_trending::GitHubTrendingSource;
 pub use self::hackernews::HackerNewsSource;
@@ -70,6 +72,7 @@ pub enum SourceAdapter {
     Noop(NoopSource),
     Rss(RssSource),
     GitHubTrending(GitHubTrendingSource),
+    GitHubSearch(GitHubSearchSource),
     GitHubSkills(GitHubSkillsSource),
     HackerNews(HackerNewsSource),
     HuggingFace(HuggingFaceSource),
@@ -89,6 +92,7 @@ impl Source for SourceAdapter {
                 Self::Noop(s) => Box::pin(s.fetch()),
                 Self::Rss(s) => Box::pin(s.fetch()),
                 Self::GitHubTrending(s) => Box::pin(s.fetch()),
+                Self::GitHubSearch(s) => Box::pin(s.fetch()),
                 Self::GitHubSkills(s) => Box::pin(s.fetch()),
                 Self::HackerNews(s) => Box::pin(s.fetch()),
                 Self::HuggingFace(s) => Box::pin(s.fetch()),
@@ -106,6 +110,7 @@ impl Source for SourceAdapter {
             Self::Noop(s) => s.name(),
             Self::Rss(s) => s.name(),
             Self::GitHubTrending(s) => s.name(),
+            Self::GitHubSearch(s) => s.name(),
             Self::GitHubSkills(s) => s.name(),
             Self::HackerNews(s) => s.name(),
             Self::HuggingFace(s) => s.name(),
@@ -120,6 +125,7 @@ impl Source for SourceAdapter {
     fn fetch_status(&self) -> SourceFetchStatus {
         match self {
             Self::Multi(s) => s.fetch_status(),
+            Self::GitHubSearch(s) => s.fetch_status(),
             other => SourceFetchStatus::single_ok(other.name()),
         }
     }
@@ -154,23 +160,33 @@ impl Source for MultiSource {
                     }
                     Err(e) => {
                         tracing::warn!(source = source.name(), error = %e, "source failed, skipping");
-                        Err(SourceFailure {
-                            source: source.name().to_string(),
-                            error: e.to_string(),
-                        })
+                        Err(SourceFailure::from_error(source.name(), &e))
                     }
                 }
             });
             let outcomes = futures_util::future::join_all(fetches).await;
             let mut status = SourceFetchStatus::default();
             let mut entries = Vec::new();
-            for outcome in outcomes {
+            for (source, outcome) in sources.iter().zip(outcomes) {
                 match outcome {
-                    Ok((name, batch)) => {
-                        status.sources_ok.push(name);
+                    Ok((_name, batch)) => {
+                        let child = source.fetch_status();
+                        if child.sources_ok.is_empty() && child.sources_failed.is_empty() {
+                            status.sources_ok.push(source.name().to_string());
+                        } else {
+                            status.sources_ok.extend(child.sources_ok);
+                            status.sources_failed.extend(child.sources_failed);
+                        }
                         entries.extend(batch);
                     }
-                    Err(failure) => status.sources_failed.push(failure),
+                    Err(failure) => {
+                        let child = source.fetch_status();
+                        if child.sources_failed.is_empty() {
+                            status.sources_failed.push(failure);
+                        } else {
+                            status.sources_failed.extend(child.sources_failed);
+                        }
+                    }
                 }
             }
             {

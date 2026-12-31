@@ -65,7 +65,11 @@ pub async fn start_scan(State(state): State<AppState>) -> Response {
                 info!(%report, "scan completed successfully");
 
                 // Persist results to disk
-                if let Err(e) = scan_store.save(&crossref_results) {
+                if let Err(e) = scan_store.save_with_sources(
+                    &crossref_results,
+                    &report.source_status.sources_ok,
+                    &report.source_status.sources_failed,
+                ) {
                     error!(%e, "failed to persist scan results to disk");
                 }
 

@@ -980,6 +980,235 @@ name = "broken-b"
         stderr.contains("all enabled sources failed") || stderr.contains("source stage failed"),
         "stderr must explain the outage: {stderr}"
     );
+
+    let results_dir = tmp.path().join("data").join("results");
+    let saved: Vec<_> = std::fs::read_dir(&results_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(
+        saved.len(),
+        1,
+        "failed scans must still persist a results file"
+    );
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(saved[0].path()).unwrap()).unwrap();
+    assert!(
+        payload["sources_failed"]
+            .as_array()
+            .is_some_and(|failed| !failed.is_empty()),
+        "persisted failure history missing: {payload}"
+    );
+    assert!(
+        payload["sources_ok"]
+            .as_array()
+            .is_some_and(|ok| ok.is_empty()),
+        "failed sources must not be listed as ok: {payload}"
+    );
+}
+
+#[test]
+fn scan_single_rss_failure_records_sources_failed_not_ok() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_sources_config(
+        &tmp,
+        r#"
+[[sources]]
+type = "rss"
+url = "http://127.0.0.1:1/only.xml"
+name = "only-feed"
+"#,
+    );
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+
+    let results_dir = tmp.path().join("data").join("results");
+    let saved: Vec<_> = std::fs::read_dir(&results_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(saved.len(), 1);
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(saved[0].path()).unwrap()).unwrap();
+    assert!(
+        payload["sources_ok"]
+            .as_array()
+            .is_some_and(|ok| ok.is_empty()),
+        "single failed rss must not be sources_ok: {payload}"
+    );
+    let failed = payload["sources_failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{payload}");
+    assert_eq!(failed[0]["source"].as_str(), Some("rss"));
+    assert!(failed[0]["kind"].as_str().is_some_and(|k| !k.is_empty()));
+    assert!(failed[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+}
+
+#[test]
+fn report_skips_latest_scan_when_every_source_failed() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_min_config(&tmp);
+    let results_dir = tmp.path().join("data").join("results");
+    std::fs::create_dir_all(&results_dir).unwrap();
+
+    let success = serde_json::json!({
+        "meta": {
+            "id": "good-scan",
+            "scanned_at": "2026-12-30T10:00:00Z",
+            "result_count": 1
+        },
+        "results": [{
+            "analysis": {
+                "candidate": {
+                    "entry": {
+                        "title": "kept-repo",
+                        "repo_url": "https://github.com/owner/kept-repo",
+                        "description": "kept",
+                        "published": null,
+                        "source_name": "rss"
+                    },
+                    "stars": 10,
+                    "language": "Rust",
+                    "topics": [],
+                    "fork": false,
+                    "archived": false,
+                    "owner": "owner",
+                    "repo_name": "kept-repo",
+                    "category": "Other",
+                    "semantic_score": 0.0,
+                    "pushed_at": null
+                },
+                "summary": "kept",
+                "key_features": [],
+                "tech_stack": [],
+                "relevance_score": 0.5
+            },
+            "matched_repos": [],
+            "ideas": [],
+            "overall_relevance": 0.5
+        }],
+        "sources_ok": ["rss"],
+        "sources_failed": []
+    });
+    let failed = serde_json::json!({
+        "meta": {
+            "id": "failed-scan",
+            "scanned_at": "2026-12-30T11:00:00Z",
+            "result_count": 0
+        },
+        "results": [],
+        "sources_ok": [],
+        "sources_failed": [{
+            "source": "rss",
+            "error": "failed to fetch feed",
+            "kind": "fetch_failed",
+            "timestamp": "2026-12-30T11:00:00Z"
+        }]
+    });
+    std::fs::write(
+        results_dir.join("good-scan.json"),
+        serde_json::to_vec_pretty(&success).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        results_dir.join("failed-scan.json"),
+        serde_json::to_vec_pretty(&failed).unwrap(),
+    )
+    .unwrap();
+
+    let output = isolated_cmd()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "report",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report_dir = tmp.path().join("output");
+    let reports: Vec<_> = std::fs::read_dir(&report_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert!(!reports.is_empty(), "report should write a json file");
+    let body = std::fs::read_to_string(reports[0].path()).unwrap();
+    assert!(
+        body.contains("kept-repo"),
+        "report must use the last successful scan, got: {body}"
+    );
+    assert!(
+        !body.contains("\"results\": []") || body.contains("kept-repo"),
+        "report must not collapse to the failed empty scan: {body}"
+    );
+}
+
+#[test]
+fn scan_github_search_only_failure_persists_results_file() {
+    let tmp = TempDir::new().unwrap();
+    let config = write_sources_config(
+        &tmp,
+        r#"
+[[sources]]
+type = "github_search"
+queries = ["topic:cli"]
+"#,
+    );
+
+    let output = isolated_cmd()
+        .env("GITHUB_TOKEN", "definitely-not-a-valid-github-token")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "scan",
+            "--format",
+            "json",
+            "--stdout",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "github_search auth failure must exit non-zero, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results_dir = tmp.path().join("data").join("results");
+    let saved: Vec<_> = std::fs::read_dir(&results_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(saved.len(), 1, "github_search failure must persist history");
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(saved[0].path()).unwrap()).unwrap();
+    let failed = payload["sources_failed"].as_array().unwrap();
+    assert!(
+        failed.iter().any(|item| {
+            item["source"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("github-search"))
+        }),
+        "expected github-search failure in {payload}"
+    );
 }
 
 #[test]

@@ -26,6 +26,7 @@ fn parse_scan_defaults() {
             format,
             stdout,
             no_mark_seen,
+            period,
         } => {
             assert!(!dry_run);
             assert!(stage.is_none());
@@ -40,6 +41,7 @@ fn parse_scan_defaults() {
             assert!(format.is_none());
             assert!(!stdout);
             assert!(!no_mark_seen);
+            assert!(period.is_none());
         }
         other => panic!("expected Scan, got {other:?}"),
     }
@@ -358,6 +360,17 @@ fn parse_scan_bot_flags() {
             assert_eq!(max_per_repo, Some(1));
             assert_eq!(format.map(repo_radar::cli::CliFormat::as_str), Some("json"));
             assert!(stdout);
+        }
+        other => panic!("expected Scan, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_scan_period_flag() {
+    let cli = Cli::try_parse_from(["repo-radar", "scan", "--period", "weekly"]).unwrap();
+    match cli.command {
+        repo_radar::cli::Command::Scan { period, .. } => {
+            assert_eq!(period.as_deref(), Some("weekly"));
         }
         other => panic!("expected Scan, got {other:?}"),
     }
